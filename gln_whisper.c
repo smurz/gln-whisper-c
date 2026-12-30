@@ -2211,33 +2211,79 @@ static void compute_log_mel(const WhisperModel *m, const float *audio480k, float
 }
 
 /* =========================================================================
- * 8. Full Transcription & CLI / Serve / Batch Benchmark
+ * 8. Language Detection (all 99 Whisper languages), Anti-Hallucination
+ *    Decoding, CLI / Serve / Batch Benchmark, and WebAssembly C API
  * ========================================================================= */
+static const char *WHISPER_LANGS[99] = {
+    "en","zh","de","es","ru","ko","fr","ja","pt","tr",
+    "pl","ca","nl","ar","sv","it","id","hi","fi","vi",
+    "he","uk","el","ms","cs","ro","da","hu","ta","no",
+    "th","ur","hr","bg","lt","la","mi","ml","cy","sk",
+    "te","fa","lv","bn","sr","az","sl","kn","et","mk",
+    "br","eu","is","hy","ne","mn","bs","kk","sq","sw",
+    "gl","mr","pa","si","km","sn","yo","so","af","oc",
+    "ka","be","tg","sd","gu","am","yi","lo","uz","fo",
+    "ht","ps","tk","nn","mt","sa","lb","my","bo","tl",
+    "mg","as","tt","haw","ln","ha","ba","jw","su"
+};
+
+/* Official OpenAI Whisper non-speech symbol suppression list (multilingual BPE) */
+static const int WHISPER_SUPPRESS_TOKENS[] = {
+    1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63,
+    90, 91, 92, 93, 359, 503, 522, 542, 873, 893, 902, 918, 922, 931, 1350,
+    1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667,
+    6585, 6647, 7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562,
+    13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362, 18956, 20075,
+    21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470,
+    36865, 42863, 47425, 49870, 50254
+};
+
 static int parse_lang_token(const char *s) {
-    if (!s || !*s) return 50259;
-    if (strcmp(s, "en") == 0) return 50259;
-    if (strcmp(s, "zh") == 0) return 50260;
-    if (strcmp(s, "de") == 0) return 50261;
-    if (strcmp(s, "es") == 0) return 50262;
-    if (strcmp(s, "ru") == 0) return 50263;
-    if (strcmp(s, "ko") == 0) return 50264;
-    if (strcmp(s, "fr") == 0) return 50265;
-    if (strcmp(s, "ja") == 0) return 50266;
-    if (strcmp(s, "pt") == 0) return 50267;
-    if (strcmp(s, "tr") == 0) return 50268;
-    if (strcmp(s, "pl") == 0) return 50269;
-    if (strcmp(s, "it") == 0) return 50274;
-    if (strcmp(s, "uk") == 0) return 50280;
+    if (!s || !*s || strcmp(s, "auto") == 0) return 0;
+    for (int i = 0; i < 99; ++i) {
+        if (strcmp(s, WHISPER_LANGS[i]) == 0) return 50259 + i;
+    }
     int v = atoi(s);
-    return (v >= 50259 && v <= 50357) ? v : 50259;
+    return (v >= 50259 && v <= 50357) ? v : 0;
 }
 
+static const char *lang_token_to_code(int tok) {
+    if (tok >= 50259 && tok <= 50357) return WHISPER_LANGS[tok - 50259];
+    return "en";
+}
+
+typedef struct {
+    double ms_mel, ms_enc, ms_dec;
+    int n_tokens;
+    int lang_tok;
+    float lang_prob;
+    float no_speech_prob;
+    float avg_logprob;
+} TranscribeInfo;
+
 static void transcribe_pcm480k(const WhisperModel *m, const float *audio480k, int lang_tok, int max_new,
-                               char *out_text, size_t out_cap,
-                               double *ms_mel, double *ms_enc, double *ms_dec, int *n_toks_out) {
+                               char *out_text, size_t out_cap, TranscribeInfo *info) {
+    TranscribeInfo local_info;
+    memset(&local_info, 0, sizeof(local_info));
+    local_info.lang_tok = (lang_tok >= 50259 && lang_tok <= 50357) ? lang_tok : 50259;
+
+    /* Fast silence gate: avoid running encoder/decoder on empty audio */
+    float peak = 0.0f;
+    for (int i = 0; i < 480000; ++i) {
+        float a = fabsf(audio480k[i]);
+        if (a > peak) peak = a;
+    }
+    if (peak < 5e-4f) {
+        out_text[0] = '\0';
+        local_info.no_speech_prob = 1.0f;
+        if (info) *info = local_info;
+        return;
+    }
+
     float *mel = (float *)aligned_alloc64(80 * 3000 * sizeof(float));
     float *feat = (float *)aligned_alloc64(1500 * 384 * sizeof(float));
     float *logits = (float *)aligned_alloc64((size_t)m->hdr.n_vocab * sizeof(float));
+    const int V = (int)m->hdr.n_vocab;
 
     if (max_new < 1) max_new = 1;
     if (max_new > MAX_DEC_CTX - 8) max_new = MAX_DEC_CTX - 8;
@@ -2253,27 +2299,133 @@ static void transcribe_pcm480k(const WhisperModel *m, const float *audio480k, in
     DecoderCache cache;
     decoder_cache_init(&cache, m, feat);
     g_ms_dec_kv += now_ms() - t_kv0;
-    int prefix[4] = {50258, lang_tok, 50359, 50363};
-    int gen[MAX_DEC_CTX], n_gen = 0;
 
-    whisper_decode_step(m, &cache, prefix, 4, logits);
-    for (int step = 0; step < max_new; ++step) {
-        int best = 0;
-        float best_v = logits[0];
-        for (int v = 1; v < (int)m->hdr.n_vocab; ++v) {
-            if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+    /* Step 0: feed <|startoftranscript|> (50258) to get official no_speech_prob + 99-language probabilities */
+    int sot = 50258;
+    whisper_decode_step(m, &cache, &sot, 1, logits);
+
+    float max_all = logits[0];
+    for (int v = 1; v < V; ++v) if (logits[v] > max_all) max_all = logits[v];
+    double sum_all = 0.0;
+    for (int v = 0; v < V; ++v) sum_all += exp((double)(logits[v] - max_all));
+    float no_speech_prob = (float)(exp((double)(logits[50362] - max_all)) / sum_all);
+    local_info.no_speech_prob = no_speech_prob;
+
+    /* Language detection over tokens [50259..50357] */
+    int best_lang = 50259;
+    float max_lang = logits[50259];
+    for (int v = 50260; v <= 50357; ++v) {
+        if (logits[v] > max_lang) { max_lang = logits[v]; best_lang = v; }
+    }
+    double sum_lang = 0.0;
+    for (int v = 50259; v <= 50357; ++v) sum_lang += exp((double)(logits[v] - max_lang));
+    if (lang_tok == 0) lang_tok = best_lang;
+    local_info.lang_tok = lang_tok;
+    local_info.lang_prob = (float)(exp((double)(logits[lang_tok] - max_lang)) / sum_lang);
+
+    int gen[MAX_DEC_CTX], n_gen = 0;
+    double sum_logprob = 0.0;
+
+    if (no_speech_prob <= 0.85f) {
+        /* Step 1: feed [<|lang|>, <|transcribe|>, <|notimestamps|>] continuing the same KV cache */
+        int rest[3] = {lang_tok, 50359, 50363};
+        whisper_decode_step(m, &cache, rest, 3, logits);
+
+        const int n_sup = (int)(sizeof(WHISPER_SUPPRESS_TOKENS) / sizeof(WHISPER_SUPPRESS_TOKENS[0]));
+
+        for (int step = 0; step < max_new; ++step) {
+            /* 1. Suppress all special/timestamp tokens > EOT (50258..V-1) and non-speech symbols */
+            for (int v = 50258; v < V; ++v) logits[v] = -1e30f;
+            for (int s = 0; s < n_sup; ++s) {
+                int tid = WHISPER_SUPPRESS_TOKENS[s];
+                if (tid >= 0 && tid < V) logits[tid] = -1e30f;
+            }
+            if (step == 0) {
+                logits[220] = -1e30f; /* Suppress blank space as first token */
+            }
+
+            /* 2. N-gram repetition-loop protection (prevents greedy 1,1,1... / phrase cycles) */
+            int hard_stop = 0;
+            for (int p = 1; p <= 12; ++p) {
+                if (n_gen >= 2 * p &&
+                    memcmp(gen + n_gen - p, gen + n_gen - 2 * p, (size_t)p * sizeof(int)) == 0) {
+                    int reps = 2;
+                    while (n_gen >= (reps + 1) * p &&
+                           memcmp(gen + n_gen - p, gen + n_gen - (reps + 1) * p, (size_t)p * sizeof(int)) == 0) {
+                        ++reps;
+                    }
+                    if (reps >= 3) {
+                        /* Already repeated 3 full cycles -> trim redundant cycles & stop */
+                        n_gen -= (reps - 1) * p;
+                        hard_stop = 1;
+                        break;
+                    }
+                    int next_loop_tok = gen[n_gen - p];
+                    if (next_loop_tok >= 0 && next_loop_tok < 50257) {
+                        logits[next_loop_tok] -= 7.0f;
+                        logits[50257] += 1.5f;
+                    }
+                }
+            }
+            if (hard_stop) break;
+
+            /* Soft sliding-window penalty if the same token repeats excessively in last 16 tokens */
+            int win_start = n_gen > 16 ? (n_gen - 16) : 0;
+            for (int i = win_start; i < n_gen; ++i) {
+                int tok = gen[i];
+                if (tok < 0 || tok >= 50257) continue;
+                int cnt = 0;
+                for (int j = win_start; j < n_gen; ++j) if (gen[j] == tok) ++cnt;
+                if (cnt >= 5) logits[tok] -= 1.2f * (float)(cnt - 4);
+            }
+
+            /* 3. Pick best token & track exact log-probability */
+            int best = 0;
+            float best_v = logits[0];
+            for (int v = 1; v < V; ++v) {
+                if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+            }
+            double z = 0.0;
+            for (int v = 0; v < 50258; ++v) {
+                if (logits[v] > -1e20f) z += exp((double)(logits[v] - best_v));
+            }
+            double tok_lp = -log(z > 1.0 ? z : 1.0);
+
+            if (best == 50257) break;
+            sum_logprob += tok_lp;
+            gen[n_gen++] = best;
+
+            /* Immediate post-append 3x cycle check */
+            int broke_loop = 0;
+            for (int p = 1; p <= 12; ++p) {
+                if (n_gen >= 3 * p &&
+                    memcmp(gen + n_gen - p, gen + n_gen - 2 * p, (size_t)p * sizeof(int)) == 0 &&
+                    memcmp(gen + n_gen - p, gen + n_gen - 3 * p, (size_t)p * sizeof(int)) == 0) {
+                    n_gen -= 2 * p;
+                    broke_loop = 1;
+                    break;
+                }
+            }
+            if (broke_loop) break;
+
+            if (step + 1 < max_new) whisper_decode_step(m, &cache, &best, 1, logits);
         }
-        if (best == 50257) break;
-        gen[n_gen++] = best;
-        if (step + 1 < max_new) whisper_decode_step(m, &cache, &best, 1, logits);
     }
     decoder_cache_free(&cache);
     double t3 = now_ms();
 
+    float avg_lp = (n_gen > 0) ? (float)(sum_logprob / (double)n_gen) : 0.0f;
+    local_info.avg_logprob = avg_lp;
+
+    /* Standard OpenAI Whisper hallucination rejection on silence/noise */
+    if ((no_speech_prob > 0.60f && avg_lp < -1.0f) || (n_gen >= 8 && avg_lp < -1.45f)) {
+        n_gen = 0;
+    }
+
     size_t pos = 0;
     for (int i = 0; i < n_gen; ++i) {
         int tid = gen[i];
-        if (tid >= 0 && tid < (int)m->hdr.n_vocab) {
+        if (tid >= 0 && tid < 50257) {
             uint32_t o0 = m->vocab_off[tid], o1 = m->vocab_off[tid + 1];
             uint32_t len = o1 - o0;
             if (pos + len + 1 < out_cap) { memcpy(out_text + pos, m->vocab_bytes + o0, len); pos += len; }
@@ -2287,10 +2439,11 @@ static void transcribe_pcm480k(const WhisperModel *m, const float *audio480k, in
     while (e > 0 && (out_text[e - 1] == ' ' || out_text[e - 1] == '\t' || out_text[e - 1] == '\n' || out_text[e - 1] == '\r'))
         out_text[--e] = '\0';
 
-    if (ms_mel) *ms_mel = t1 - t0;
-    if (ms_enc) *ms_enc = t2 - t1;
-    if (ms_dec) *ms_dec = t3 - t2;
-    if (n_toks_out) *n_toks_out = n_gen;
+    local_info.ms_mel = t1 - t0;
+    local_info.ms_enc = t2 - t1;
+    local_info.ms_dec = t3 - t2;
+    local_info.n_tokens = n_gen;
+    if (info) *info = local_info;
 
     aligned_free64(logits); aligned_free64(feat); aligned_free64(mel);
 }
@@ -2363,10 +2516,9 @@ const char *gln_wasm_transcribe_pcm(const float *pcm_16k, int n_samples, const c
     if (max_tokens <= 0) max_tokens = 128;
     int ltok = parse_lang_token(lang);
     char text[2048];
-    double mm = 0, me = 0, md = 0;
-    int nt = 0;
+    TranscribeInfo info;
     g_ms_conv = g_ms_enc_gemm = g_ms_enc_mha = g_ms_dec_kv = g_ms_dec_blk = g_ms_dec_emb = 0;
-    transcribe_pcm480k(&g_wasm_model, audio, ltok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+    transcribe_pcm480k(&g_wasm_model, audio, ltok, max_tokens, text, sizeof(text), &info);
     aligned_free64(audio);
 
     size_t pos = 0;
@@ -2381,28 +2533,30 @@ const char *gln_wasm_transcribe_pcm(const float *pcm_16k, int n_samples, const c
         else if (ch >= 0x20) { g_wasm_json[pos++] = (char)ch; }
     }
     snprintf(g_wasm_json + pos, sizeof(g_wasm_json) - pos,
-             "\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,"
+             "\",\"lang\":\"%s\",\"lang_prob\":%.3f,\"no_speech_prob\":%.3f,\"avg_logprob\":%.3f,"
+             "\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,"
              "\"conv_ms\":%.1f,\"gemm_ms\":%.1f,\"mha_ms\":%.1f,\"kv_ms\":%.1f,\"blk_ms\":%.1f,\"emb_ms\":%.1f,"
              "\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}",
-             nt, mm, me, md, mm + me + md,
+             lang_token_to_code(info.lang_tok), info.lang_prob, info.no_speech_prob, info.avg_logprob,
+             info.n_tokens, info.ms_mel, info.ms_enc, info.ms_dec, info.ms_mel + info.ms_enc + info.ms_dec,
              g_ms_conv, g_ms_enc_gemm, g_ms_enc_mha, g_ms_dec_kv, g_ms_dec_blk, g_ms_dec_emb,
              (double)g_wasm_model.file_bytes / 1e6, g_wasm_load_ms, GLN_BACKEND_NAME);
     return g_wasm_json;
 }
 #else
 static void transcribe_wav(const WhisperModel *m, const char *wav_path, int lang_tok, int max_new,
-                           char *out_text, size_t out_cap,
-                           double *ms_mel, double *ms_enc, double *ms_dec, int *n_toks_out) {
+                           char *out_text, size_t out_cap, TranscribeInfo *info) {
     float *audio = (float *)aligned_alloc64(480000 * sizeof(float));
     double t0 = now_ms();
     if (load_wav_16k(wav_path, audio) != 0) {
         snprintf(out_text, out_cap, "<ERR>");
+        if (info) memset(info, 0, sizeof(*info));
         aligned_free64(audio);
         return;
     }
     double t_wav = now_ms() - t0;
-    transcribe_pcm480k(m, audio, lang_tok, max_new, out_text, out_cap, ms_mel, ms_enc, ms_dec, n_toks_out);
-    if (ms_mel) *ms_mel += t_wav;
+    transcribe_pcm480k(m, audio, lang_tok, max_new, out_text, out_cap, info);
+    if (info) info->ms_mel += t_wav;
     aligned_free64(audio);
 }
 
@@ -2419,14 +2573,14 @@ int main(int argc, char **argv) {
     init_dft_tables();
 
     if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("gln_whisper v0.3.0 (%s)\n", GLN_BACKEND_NAME);
+        printf("gln_whisper v0.4.0 (%s)\n", GLN_BACKEND_NAME);
         return 0;
     }
 
     if (argc < 3) {
-        printf("gln_whisper v0.3.0 (%s)\n", GLN_BACKEND_NAME);
+        printf("gln_whisper v0.4.0 (%s)\n", GLN_BACKEND_NAME);
         printf("Usage:\n");
-        printf("  gln_whisper <model.glnc> <audio.wav> [--lang en|ru|de|es|fr|...] [--max-tokens N] [--threads N] [--warmup N] [--repeat N]\n");
+        printf("  gln_whisper <model.glnc> <audio.wav> [--lang auto|en|ru|de|es|...] [--max-tokens N] [--threads N] [--warmup N] [--repeat N]\n");
         printf("  gln_whisper <model.glnc> --batch-test <speech_dir> [--threads N]\n");
         printf("  gln_whisper <model.glnc> --serve [--max-tokens N] [--threads N]\n");
         printf("  gln_whisper --version\n");
@@ -2434,7 +2588,7 @@ int main(int argc, char **argv) {
     }
 
     const char *model_path = argv[1];
-    int threads = 0, lang_tok = 50259, max_tokens = 128, warmup = 1, repeat = 1, batch_mode = 0, serve_mode = 0;
+    int threads = 0, lang_tok = 0, max_tokens = 128, warmup = 1, repeat = 1, batch_mode = 0, serve_mode = 0;
     const char *speech_dir = NULL, *wav_path = NULL;
 
     for (int i = 2; i < argc; ++i) {
@@ -2469,9 +2623,8 @@ int main(int argc, char **argv) {
             int ltok = parse_lang_token(line);
             const char *wp = sp + 1;
             char text[2048];
-            double mm = 0, me = 0, md = 0;
-            int nt = 0;
-            transcribe_wav(&m, wp, ltok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+            TranscribeInfo info;
+            transcribe_wav(&m, wp, ltok, max_tokens, text, sizeof(text), &info);
             printf("{\"text\":\"");
             for (const char *p = text; *p; ++p) {
                 unsigned char ch = (unsigned char)*p;
@@ -2482,8 +2635,12 @@ int main(int argc, char **argv) {
                 else if (ch == '\t') printf("\\t");
                 else if (ch >= 0x20) putchar(ch);
             }
-            printf("\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}\n",
-                   nt, mm, me, md, mm + me + md, (double)m.file_bytes / 1e6, ms_load, GLN_BACKEND_NAME);
+            printf("\",\"lang\":\"%s\",\"lang_prob\":%.3f,\"no_speech_prob\":%.3f,\"avg_logprob\":%.3f,"
+                   "\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,"
+                   "\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}\n",
+                   lang_token_to_code(info.lang_tok), info.lang_prob, info.no_speech_prob, info.avg_logprob,
+                   info.n_tokens, info.ms_mel, info.ms_enc, info.ms_dec, info.ms_mel + info.ms_enc + info.ms_dec,
+                   (double)m.file_bytes / 1e6, ms_load, GLN_BACKEND_NAME);
             fflush(stdout);
         }
         free_model(&m);
@@ -2495,21 +2652,22 @@ int main(int argc, char **argv) {
            GLN_BACKEND_NAME, model_path, (double)m.file_bytes / 1e6, g_tp.n_threads, ms_load);
 
     if (!batch_mode) {
-        if (!wav_path) { fprintf(stderr, "Missing WAV path.\n"); aligned_free64(m.file_buf); tp_destroy(); return 1; }
+        if (!wav_path) { fprintf(stderr, "Missing WAV path.\n"); free_model(&m); tp_destroy(); return 1; }
         char text[2048];
-        double mm = 0, me = 0, md = 0;
-        int nt = 0;
-        for (int w = 0; w < warmup; ++w) transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+        TranscribeInfo info;
+        for (int w = 0; w < warmup; ++w) transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &info);
         g_ms_conv = g_ms_enc_gemm = g_ms_enc_mha = g_ms_dec_kv = g_ms_dec_blk = g_ms_dec_emb = 0;
         double tot_arr[64], sum_m = 0, sum_e = 0, sum_d = 0;
         int reps = repeat > 64 ? 64 : (repeat < 1 ? 1 : repeat);
         for (int r = 0; r < reps; ++r) {
-            transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
-            tot_arr[r] = mm + me + md;
-            sum_m += mm; sum_e += me; sum_d += md;
+            transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &info);
+            tot_arr[r] = info.ms_mel + info.ms_enc + info.ms_dec;
+            sum_m += info.ms_mel; sum_e += info.ms_enc; sum_d += info.ms_dec;
         }
         qsort(tot_arr, reps, sizeof(double), cmp_double);
-        printf("  Text : '%s' (%d tokens)\n", text, nt);
+        printf("  Lang : %s (%.1f%%) | no_speech=%.2f | avg_lp=%.2f\n",
+               lang_token_to_code(info.lang_tok), info.lang_prob * 100.0f, info.no_speech_prob, info.avg_logprob);
+        printf("  Text : '%s' (%d tokens)\n", text, info.n_tokens);
         printf("  Time : p50=%.1f ms (mel=%.1f enc=%.1f [conv=%.1f gemm=%.1f mha=%.1f] dec=%.1f [kv=%.1f blk=%.1f emb=%.1f])\n",
                tot_arr[reps / 2], sum_m / reps, sum_e / reps, g_ms_conv / reps, g_ms_enc_gemm / reps, g_ms_enc_mha / reps,
                sum_d / reps, g_ms_dec_kv / reps, g_ms_dec_blk / reps, g_ms_dec_emb / reps);
@@ -2517,7 +2675,7 @@ int main(int argc, char **argv) {
         char mpath[512];
         snprintf(mpath, sizeof(mpath), "%s/manifest.jsonl", speech_dir);
         FILE *f = fopen(mpath, "rb");
-        if (!f) { fprintf(stderr, "Cannot open %s\n", mpath); aligned_free64(m.file_buf); tp_destroy(); return 1; }
+        if (!f) { fprintf(stderr, "Cannot open %s\n", mpath); free_model(&m); tp_destroy(); return 1; }
         char line[2048];
         double times[256], sum_m = 0, sum_e = 0, sum_d = 0;
         int n = 0;
@@ -2536,12 +2694,12 @@ int main(int argc, char **argv) {
             char full_wav[512];
             snprintf(full_wav, sizeof(full_wav), "%s/%s", speech_dir, wname);
             char text[1024];
-            double mm = 0, me = 0, md = 0;
-            int nt = 0;
-            transcribe_wav(&m, full_wav, ltok, 24, text, sizeof(text), &mm, &me, &md, &nt);
-            times[n++] = mm + me + md;
-            sum_m += mm; sum_e += me; sum_d += md;
-            if (n <= 6) printf("  %s -> '%s' (%.1f ms: mel=%.1f enc=%.1f dec=%.1f)\n", wname, text, mm + me + md, mm, me, md);
+            TranscribeInfo info;
+            transcribe_wav(&m, full_wav, ltok, 24, text, sizeof(text), &info);
+            double tot = info.ms_mel + info.ms_enc + info.ms_dec;
+            times[n++] = tot;
+            sum_m += info.ms_mel; sum_e += info.ms_enc; sum_d += info.ms_dec;
+            if (n <= 6) printf("  %s -> '%s' (%.1f ms: mel=%.1f enc=%.1f dec=%.1f)\n", wname, text, tot, info.ms_mel, info.ms_enc, info.ms_dec);
         }
         fclose(f);
         double t_all = now_ms() - t_all0;

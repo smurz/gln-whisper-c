@@ -166,6 +166,7 @@
           <button type="button" id="btnUpload">Upload Audio...</button>
         </label>
         <select id="langSelect" title="Whisper decoder language token">
+          <option value="auto" selected>Language: Auto-detect (99 languages)</option>
           <option value="en">Language: English (en)</option>
           <option value="ru">Language: Russian (ru)</option>
           <option value="de">Language: German (de)</option>
@@ -379,6 +380,7 @@ function renderResults(items) {
       </div>
       <div class="res-text">${(r.text || "<empty>").replace(/</g, "&lt;")}</div>
       <div class="res-stats">
+        <span>Lang: <b>${(r.lang || "").toUpperCase()}${typeof r.lang_prob === "number" ? " (" + Math.round(r.lang_prob * 100) + "%)" : ""}</b></span>
         <span>Total: <b>${r.total_ms.toFixed(0)} ms</b></span>
         <span>mel: <b>${r.mel_ms.toFixed(0)}</b></span>
         <span>enc: <b>${r.enc_ms.toFixed(0)}</b></span>

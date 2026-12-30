@@ -26,7 +26,7 @@ PREFERRED_ORDER = [
     "FP16_Original",
 ]
 
-VALID_LANGS = {"en", "ru", "de", "es", "fr", "zh", "ja", "ko", "pt", "tr", "pl", "it", "uk"}
+VALID_LANGS = {"auto", "en", "ru", "de", "es", "fr", "zh", "ja", "ko", "pt", "tr", "pl", "it", "uk"}
 
 
 class WarmCWorker:
@@ -62,7 +62,7 @@ class WarmCWorker:
             raise RuntimeError(f"Worker {self.model_name} failed: {ready} | {err}")
 
     def transcribe(self, wav_path: str, lang: str) -> dict:
-        lang = lang if lang in VALID_LANGS else "en"
+        lang = lang if lang in VALID_LANGS else "auto"
         with self.lock:
             self._ensure_started()
             self.proc.stdin.write(f"{lang} {wav_path}\n")
@@ -188,7 +188,7 @@ def make_handler(html_path: Path, speech_dir: Path | None, models_meta: list[dic
                     if not wav_file.exists():
                         self._send_json({"error": f"WAV not found: {wav_name}"}, 404)
                         return
-                    lang = req.get("lang", "en")
+                    lang = req.get("lang", "auto")
                     models = [m for m in req.get("models", []) if m in workers]
                     if not models and public_models:
                         models = [public_models[0]["id"]]
@@ -201,7 +201,7 @@ def make_handler(html_path: Path, speech_dir: Path | None, models_meta: list[dic
             if parsed.path == "/api/transcribe_upload":
                 try:
                     qs = parse_qs(parsed.query)
-                    lang = qs.get("lang", ["en"])[0]
+                    lang = qs.get("lang", ["auto"])[0]
                     models_raw = qs.get("models", [""])[0].split(",")
                     models = [m for m in models_raw if m in workers]
                     if not models and public_models:

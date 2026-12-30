@@ -41,16 +41,16 @@ Download the binary for your hardware plus `GLN_Universal_HQ.glnc` (recommended 
 Accepts any standard WAV file (mono or stereo, PCM16/24/32/Float, any sample rate — automatically downmixed and resampled to 16 kHz):
 
 ```bash
-# macOS / Linux
+# macOS / Linux (auto-detects all 99 Whisper languages by default, or pass --lang en / --lang ru)
 chmod +x gln_whisper-*
-./gln_whisper-macos-universal GLN_Universal_HQ.glnc sample.wav --lang en
+./gln_whisper-macos-universal GLN_Universal_HQ.glnc sample.wav
 ./gln_whisper-linux-x86_64-avx2 GLN_Universal_HQ.glnc sample_ru.wav --lang ru
 
 # Windows
-gln_whisper-windows-x86_64-avx2.exe GLN_Universal_HQ.glnc sample.wav --lang en
+gln_whisper-windows-x86_64-avx2.exe GLN_Universal_HQ.glnc sample.wav
 ```
 
-Supported `--lang` codes: `en`, `ru`, `de`, `es`, `fr`, `it`, `pt`, `pl`, `tr`, `uk`, `zh`, `ja`, `ko` (or any numeric Whisper language token ID `50259..50357`).
+Supports `--lang auto` (default — built-in 99-language Whisper auto-detection), any of the 99 Whisper ISO language codes (`en`, `ru`, `de`, `es`, `fr`, `it`, `pt`, `pl`, `tr`, `uk`, `zh`, `ja`, `ko`, ...), or a numeric Whisper language token ID (`50259..50357`). Built-in decoding includes OpenAI Whisper special/non-speech token suppression, `<|nospeech|>` + log-probability silence rejection, and n-gram repetition-loop breaking.
 
 ### 2. Local Browser UI (Microphone + Drag-and-Drop WAV/MP3/OGG/M4A)
 

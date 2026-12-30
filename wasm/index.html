@@ -45,7 +45,7 @@
   }
   .card h2 {
     font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
-    color: var(--muted); margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;
+    color: var(--muted); margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   select, button {
@@ -64,6 +64,9 @@
     background: #2b1820; border-color: #6b2639; color: #fda4af; font-weight: 600;
     display: inline-flex; align-items: center; gap: 8px;
   }
+  .btn-rec.arming {
+    background: #332711; border-color: #92661a; color: var(--amber);
+  }
   .btn-rec.recording {
     background: #dc2626; border-color: #ef4444; color: #fff;
     animation: pulse 1.1s infinite;
@@ -72,6 +75,17 @@
     0%, 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.55); }
     50% { box-shadow: 0 0 0 10px rgba(239,68,68,0); }
   }
+  .vu-row {
+    display: none; align-items: center; gap: 10px; margin-top: 12px;
+    background: rgba(11,14,20,0.55); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
+  }
+  .vu-row.show { display: flex; }
+  .vu-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
+  .vu-dot.live { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+  .vu-track { flex: 1; height: 8px; background: #0e141f; border-radius: 99px; overflow: hidden; }
+  .vu-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--green), var(--amber), #ef4444); transition: width 0.05s linear; }
+  .vu-label { font-size: 12px; font-weight: 600; color: var(--text); min-width: 110px; text-align: right; }
+
   .progress-wrap {
     height: 7px; background: #0e141f; border-radius: 99px; overflow: hidden;
     margin-top: 12px; display: none;
@@ -94,6 +108,7 @@
 
   .status { font-size: 12.5px; color: var(--muted); margin-top: 10px; min-height: 18px; }
   .status.ok { color: var(--green); }
+  .status.warn { color: var(--amber); }
   .status.err { color: var(--red); }
 
   .res-box {
@@ -106,6 +121,9 @@
   }
   .res-stats { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
   .res-stats b { color: var(--text); }
+  .lang-pill {
+    background: #1b362d; color: var(--green); border-radius: 6px; padding: 1px 7px; font-weight: 700;
+  }
   .bar-wrap { height: 5px; background: #0e141f; border-radius: 99px; overflow: hidden; margin-top: 8px; display: flex; }
   .bar-mel { background: var(--amber); }
   .bar-enc { background: var(--accent); }
@@ -171,21 +189,28 @@
         <button type="button" id="btnUploadAudio">Upload Audio...</button>
       </label>
       <select id="langSelect" title="Whisper decoder language">
-        <option value="en">Language: English (en)</option>
-        <option value="ru">Language: Russian (ru)</option>
-        <option value="de">Language: German (de)</option>
-        <option value="es">Language: Spanish (es)</option>
-        <option value="fr">Language: French (fr)</option>
-        <option value="it">Language: Italian (it)</option>
-        <option value="pt">Language: Portuguese (pt)</option>
-        <option value="pl">Language: Polish (pl)</option>
-        <option value="tr">Language: Turkish (tr)</option>
-        <option value="uk">Language: Ukrainian (uk)</option>
-        <option value="zh">Language: Chinese (zh)</option>
-        <option value="ja">Language: Japanese (ja)</option>
-        <option value="ko">Language: Korean (ko)</option>
+        <option value="auto" selected>Language: Auto-detect (99 languages)</option>
+        <option value="en">English (en)</option>
+        <option value="ru">Russian (ru)</option>
+        <option value="de">German (de)</option>
+        <option value="es">Spanish (es)</option>
+        <option value="fr">French (fr)</option>
+        <option value="it">Italian (it)</option>
+        <option value="pt">Portuguese (pt)</option>
+        <option value="pl">Polish (pl)</option>
+        <option value="tr">Turkish (tr)</option>
+        <option value="uk">Ukrainian (uk)</option>
+        <option value="zh">Chinese (zh)</option>
+        <option value="ja">Japanese (ja)</option>
+        <option value="ko">Korean (ko)</option>
       </select>
       <button id="btnTranscribe" class="btn-primary" disabled>Transcribe</button>
+    </div>
+
+    <div class="vu-row" id="vuRow">
+      <div class="vu-dot" id="vuDot"></div>
+      <div class="vu-track"><div class="vu-fill" id="vuFill"></div></div>
+      <div class="vu-label" id="vuLabel">Starting mic...</div>
     </div>
 
     <div class="dropzone" id="dropzone">
@@ -226,9 +251,12 @@ const worker = new Worker("./worker.js");
 
 let modelReady = false;
 let busy = false;
+let recState = "idle"; // "idle" | "arming" | "recording" | "stopping"
 let currentPcm = null; // Float32Array @ 16 kHz mono
 let lastText = "";
-let mediaStream = null, audioCtx = null, processor = null, recChunks = [], recStart = 0, recTimerInt = null;
+
+let mediaStream = null, audioCtx = null, workletNode = null, fallbackProc = null, silentGain = null;
+let recChunks = [], recStart = 0, recTimerInt = null, workletBlobUrl = null;
 
 const elBackend = document.getElementById("pillBackend");
 const elPillModel = document.getElementById("pillModel");
@@ -243,6 +271,10 @@ const elModelStatus = document.getElementById("modelStatus");
 
 const elBtnRec = document.getElementById("btnRec");
 const elRecTimer = document.getElementById("recTimer");
+const elVuRow = document.getElementById("vuRow");
+const elVuDot = document.getElementById("vuDot");
+const elVuFill = document.getElementById("vuFill");
+const elVuLabel = document.getElementById("vuLabel");
 const elBtnUpload = document.getElementById("btnUploadAudio");
 const elAudioInput = document.getElementById("audioFileInput");
 const elLang = document.getElementById("langSelect");
@@ -262,10 +294,10 @@ const elBtnCopy = document.getElementById("btnCopy");
 const elHistory = document.getElementById("history");
 
 function updateButtons() {
-  elBtnLoad.disabled = busy;
-  elBtnLocalGlnc.disabled = busy;
-  elBtnRec.disabled = !modelReady || (busy && !mediaStream);
-  elBtnTranscribe.disabled = !modelReady || busy || !currentPcm;
+  elBtnLoad.disabled = busy || recState !== "idle";
+  elBtnLocalGlnc.disabled = busy || recState !== "idle";
+  elBtnRec.disabled = !modelReady || busy || recState === "arming" || recState === "stopping";
+  elBtnTranscribe.disabled = !modelReady || busy || recState !== "idle" || !currentPcm;
 }
 
 function setModelStatus(msg, cls = "") {
@@ -294,6 +326,63 @@ function encodeWav16k(samples) {
     v.setInt16(off, s < 0 ? s * 32768 : s * 32767, true);
   }
   return new Blob([buf], { type: "audio/wav" });
+}
+
+/* Clean mic PCM: trim dead leading/trailing silence (keeping 150ms pre-roll & 220ms post-roll)
+ * and gently normalize quiet microphones so Whisper gets clean speech without noise-floor drift. */
+function preprocessMicPcm16k(raw) {
+  const sr = 16000;
+  const hop = 160; // 10 ms frames
+  const nFrames = Math.floor(raw.length / hop);
+  if (nFrames < 5) return raw;
+
+  let peak = 0;
+  const rms = new Float32Array(nFrames);
+  for (let f = 0; f < nFrames; ++f) {
+    let s2 = 0;
+    const base = f * hop;
+    for (let i = 0; i < hop; ++i) {
+      const v = raw[base + i];
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+      s2 += v * v;
+    }
+    rms[f] = Math.sqrt(s2 / hop);
+  }
+  if (peak < 0.001) return raw;
+
+  const sorted = Float32Array.from(rms).sort();
+  const noiseFloor = sorted[Math.floor(nFrames * 0.15)];
+  const thresh = Math.max(0.005, noiseFloor * 2.2, peak * 0.025);
+
+  let first = -1, last = -1;
+  for (let f = 0; f < nFrames; ++f) {
+    if (rms[f] >= thresh) {
+      if (first === -1) first = f;
+      last = f;
+    }
+  }
+
+  let out;
+  if (first !== -1 && last >= first) {
+    const startSample = Math.max(0, (first - 20) * hop); // 200 ms pre-roll
+    const endSample = Math.min(raw.length, (last + 25) * hop); // 250 ms post-roll
+    out = raw.slice(startSample, endSample);
+  } else {
+    out = new Float32Array(raw);
+  }
+
+  // Gentle auto-gain ONLY if speech is quiet (never clip loud voices)
+  let outPeak = 0;
+  for (let i = 0; i < out.length; ++i) {
+    const a = Math.abs(out[i]);
+    if (a > outPeak) outPeak = a;
+  }
+  if (outPeak > 0.005 && outPeak < 0.28) {
+    const gain = Math.min(5.0, 0.45 / outPeak);
+    for (let i = 0; i < out.length; ++i) out[i] = Math.max(-1, Math.min(1, out[i] * gain));
+  }
+  return out;
 }
 
 async function decodeTo16kFloat(arrayBuf) {
@@ -363,9 +452,18 @@ worker.onmessage = (ev) => {
       return;
     }
     lastText = r.text || "";
-    elOutText.textContent = lastText || "<empty>";
+    const langCode = (r.lang || elLang.value || "en").toUpperCase();
+    const langPct = typeof r.lang_prob === "number" ? Math.round(r.lang_prob * 100) : null;
+    const langTag = langPct !== null ? `${langCode} (${langPct}%)` : langCode;
+
+    if (!lastText) {
+      elOutText.innerHTML = `<span style="color:var(--muted);font-weight:400;font-size:15px;">&lt;no speech detected&gt;</span>`;
+    } else {
+      elOutText.textContent = lastText;
+    }
     elBtnCopy.disabled = !lastText;
     elOutStats.innerHTML = `
+      <span class="lang-pill">${langTag}</span>
       <span>Total: <b>${r.total_ms.toFixed(0)} ms</b></span>
       <span>mel: <b>${r.mel_ms.toFixed(0)} ms</b></span>
       <span>enc: <b>${r.enc_ms.toFixed(0)} ms</b></span>
@@ -381,12 +479,15 @@ worker.onmessage = (ev) => {
     elBarEnc.style.width = pe + "%";
     elBarDec.style.width = pd + "%";
     elOutBar.style.display = "flex";
-    setAudioStatus(`Done in ${r.total_ms.toFixed(0)} ms (${r.backend}).`, "ok");
+    setAudioStatus(
+      lastText ? `Done in ${r.total_ms.toFixed(0)} ms · detected ${langTag}.` : `No speech detected (no_speech=${(r.no_speech_prob || 0).toFixed(2)}).`,
+      lastText ? "ok" : "warn"
+    );
 
     if (lastText) {
       const item = document.createElement("div");
       item.className = "hist-item";
-      item.innerHTML = `<span>${lastText.replace(/</g, "&lt;")}</span><span class="hist-meta">${elLang.value.toUpperCase()} · ${r.total_ms.toFixed(0)} ms</span>`;
+      item.innerHTML = `<span>${lastText.replace(/</g, "&lt;")}</span><span class="hist-meta">${langTag} · ${r.total_ms.toFixed(0)} ms</span>`;
       elHistory.prepend(item);
       while (elHistory.children.length > 6) elHistory.removeChild(elHistory.lastChild);
     }
@@ -442,23 +543,62 @@ dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("dragover"); };
 dz.ondragleave = () => dz.classList.remove("dragover");
 dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("dragover"); handleAudioFile(e.dataTransfer.files[0]); };
 
+/* =========================================================================
+ * Low-Latency AudioWorklet Microphone Recorder (true hardware-ready trigger)
+ * ========================================================================= */
+const WORKLET_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length > 0) {
+      this.port.postMessage(new Float32Array(ch));
+    }
+    return true;
+  }
+}
+registerProcessor("pcm-capture-processor", PcmCaptureProcessor);
+`;
+
+async function cleanupMic() {
+  clearInterval(recTimerInt);
+  elRecTimer.textContent = "";
+  elVuRow.classList.remove("show");
+  elVuDot.classList.remove("live");
+  elVuFill.style.width = "0%";
+  if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; }
+  if (fallbackProc) { try { fallbackProc.disconnect(); } catch (_) {} fallbackProc = null; }
+  if (silentGain) { try { silentGain.disconnect(); } catch (_) {} silentGain = null; }
+  if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
+  const sr = audioCtx ? audioCtx.sampleRate : 48000;
+  if (audioCtx) { try { await audioCtx.close(); } catch (_) {} audioCtx = null; }
+  return sr;
+}
+
 elBtnRec.onclick = async () => {
-  if (mediaStream) {
-    clearInterval(recTimerInt);
-    elRecTimer.textContent = "";
+  if (recState === "recording") {
+    recState = "stopping";
     elBtnRec.classList.remove("recording");
+    elBtnRec.textContent = "Finishing...";
+    updateButtons();
+
+    // Capture a tiny 140 ms tail so the final syllable isn't cut off on click
+    await new Promise((r) => setTimeout(r, 140));
+    const sr = await cleanupMic();
+
     elBtnRec.textContent = "● Record Mic";
-    processor.disconnect();
-    mediaStream.getTracks().forEach((t) => t.stop());
-    const sr = audioCtx.sampleRate;
-    await audioCtx.close();
-    mediaStream = null;
+    recState = "idle";
 
     const totalLen = recChunks.reduce((a, b) => a + b.length, 0);
     const merged = new Float32Array(totalLen);
     let off = 0;
     for (const ch of recChunks) { merged.set(ch, off); off += ch.length; }
     recChunks = [];
+
+    if (totalLen < sr * 0.15) {
+      updateButtons();
+      setAudioStatus("Recording too short — speak after the red LIVE indicator appears.", "warn");
+      return;
+    }
 
     const outLen = Math.max(1, Math.min(480000, Math.round((merged.length * 16000) / sr)));
     const offCtx = new OfflineAudioContext(1, outLen, 16000);
@@ -469,9 +609,10 @@ elBtnRec.onclick = async () => {
     src.connect(offCtx.destination);
     src.start(0);
     const rendered = await offCtx.startRendering();
-    currentPcm = new Float32Array(rendered.getChannelData(0));
+
+    currentPcm = preprocessMicPcm16k(new Float32Array(rendered.getChannelData(0)));
     const wavBlob = encodeWav16k(currentPcm);
-    elAudioLabel.innerHTML = `Recorded from microphone (<b>${(currentPcm.length / 16000).toFixed(1)} s</b> @ 16 kHz)`;
+    elAudioLabel.innerHTML = `Recorded from microphone (<b>${(currentPcm.length / 16000).toFixed(1)} s</b> trimmed @ 16 kHz)`;
     elPlayer.src = URL.createObjectURL(wavBlob);
     elPreview.classList.add("show");
     updateButtons();
@@ -479,24 +620,100 @@ elBtnRec.onclick = async () => {
     return;
   }
 
+  if (recState !== "idle") return;
+
+  recState = "arming";
+  elBtnRec.classList.add("arming");
+  elBtnRec.textContent = "⏳ Opening mic...";
+  elVuRow.classList.add("show");
+  elVuDot.classList.remove("live");
+  elVuFill.style.width = "0%";
+  elVuLabel.textContent = "Warming up mic...";
+  setAudioStatus("Opening microphone — wait for the red LIVE indicator before speaking...", "warn");
+  updateButtons();
+
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    // Disable WebRTC echoCancellation/noiseSuppression so the browser doesn't mute the first 0.8s
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+    });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+
     const src = audioCtx.createMediaStreamSource(mediaStream);
-    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    silentGain.connect(audioCtx.destination);
+
     recChunks = [];
-    processor.onaudioprocess = (e) => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-    src.connect(processor);
-    processor.connect(audioCtx.destination);
-    recStart = Date.now();
-    elBtnRec.classList.add("recording");
-    elBtnRec.textContent = "■ Stop Recording";
-    setAudioStatus("Recording... speak and click Stop Recording.");
-    recTimerInt = setInterval(() => {
-      elRecTimer.textContent = ((Date.now() - recStart) / 1000).toFixed(1) + " s";
-    }, 100);
+    let liveStarted = false;
+    const armStartedAt = performance.now();
+
+    const onAudioChunk = (chunk) => {
+      let sum2 = 0, maxA = 0;
+      for (let i = 0; i < chunk.length; ++i) {
+        const v = chunk[i];
+        const a = Math.abs(v);
+        if (a > maxA) maxA = a;
+        sum2 += v * v;
+      }
+      const rms = Math.sqrt(sum2 / chunk.length);
+
+      // Only declare LIVE recording once hardware actually produces real audio frames
+      // (or after 350 ms fallback if the mic is hardware-muted)
+      if (!liveStarted) {
+        const waitedMs = performance.now() - armStartedAt;
+        if (maxA < 1e-6 && waitedMs < 350) return; // discard OS driver warmup zeros!
+        liveStarted = true;
+        recState = "recording";
+        recStart = Date.now();
+        elBtnRec.classList.remove("arming");
+        elBtnRec.classList.add("recording");
+        elBtnRec.textContent = "■ Stop Recording";
+        elVuDot.classList.add("live");
+        elVuLabel.textContent = maxA < 1e-6 ? "LIVE (muted?)" : "LIVE · Speak now";
+        setAudioStatus(
+          maxA < 1e-6 ? "Mic is live but signal is 0 — check system mic mute." : "Recording LIVE — speak now, then click Stop Recording.",
+          maxA < 1e-6 ? "warn" : "ok"
+        );
+        updateButtons();
+        recTimerInt = setInterval(() => {
+          elRecTimer.textContent = ((Date.now() - recStart) / 1000).toFixed(1) + " s";
+        }, 100);
+      }
+
+      recChunks.push(chunk);
+      const levelPct = Math.min(100, Math.round(Math.pow(Math.min(1, rms * 6.5), 0.65) * 100));
+      elVuFill.style.width = levelPct + "%";
+    };
+
+    if (audioCtx.audioWorklet) {
+      if (!workletBlobUrl) {
+        workletBlobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
+      }
+      await audioCtx.audioWorklet.addModule(workletBlobUrl);
+      workletNode = new AudioWorkletNode(audioCtx, "pcm-capture-processor");
+      workletNode.port.onmessage = (e) => onAudioChunk(e.data);
+      src.connect(workletNode);
+      workletNode.connect(silentGain);
+    } else {
+      fallbackProc = audioCtx.createScriptProcessor(1024, 1, 1);
+      fallbackProc.onaudioprocess = (e) => onAudioChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(fallbackProc);
+      fallbackProc.connect(silentGain);
+    }
   } catch (e) {
-    setAudioStatus("Microphone access denied: " + e.message, "err");
+    await cleanupMic();
+    recState = "idle";
+    elBtnRec.classList.remove("arming", "recording");
+    elBtnRec.textContent = "● Record Mic";
+    updateButtons();
+    setAudioStatus("Microphone error: " + e.message, "err");
   }
 };
 

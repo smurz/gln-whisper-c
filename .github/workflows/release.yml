@@ -133,9 +133,9 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cat > release_notes.md <<'EOF'
-          ## Cross-Platform Multi-Architecture Release
+          ## Cross-Platform Multi-Architecture + WebAssembly Release
 
-          Runs on **any CPU architecture** — zero external dependencies, built with native SIMD backends (`AVX2+FMA+F16C`, `ARM64-NEON`, and `Portable C99 Scalar`), universal WAV auto-resampling (mono/stereo, PCM16/24/32/Float, any sample rate -> 16 kHz), and 13 language codes.
+          Runs on **any CPU architecture or web browser** — zero external dependencies, built with native SIMD backends (`AVX2+FMA+F16C`, `ARM64-NEON`, `WASM-SIMD128`, and `Portable C99 Scalar`), universal WAV auto-resampling, **99-language automatic language detection (`--lang auto` default)**, official Whisper special/non-speech token suppression, `<|nospeech|>` silence rejection, n-gram repetition-loop breaking, and a low-latency AudioWorklet + live VU meter browser UI.
 
           ### Prebuilt Binaries
 

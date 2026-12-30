@@ -142,7 +142,7 @@ self.onmessage = async (ev) => {
     if (msg.type === "transcribe") {
       if (!loadedModelName) throw new Error("No model loaded yet.");
       const pcm = msg.pcm instanceof Float32Array ? msg.pcm : new Float32Array(msg.pcm);
-      const lang = String(msg.lang || "en");
+      const lang = String(msg.lang || "auto");
       const maxTokens = Number(msg.maxTokens || 128);
 
       const pcmPtr = Module._malloc(pcm.length * 4);

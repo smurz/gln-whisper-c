@@ -1,0 +1,230 @@
+{
+  "raw_fp16_mb": 75.52,
+  "cal_clips": [
+    "0083.wav",
+    "0073.wav",
+    "0063.wav",
+    "0089.wav",
+    "0000.wav",
+    "0084.wav",
+    "0074.wav",
+    "0064.wav",
+    "0205.wav",
+    "0195.wav",
+    "0185.wav",
+    "0211.wav",
+    "0122.wav",
+    "0206.wav",
+    "0196.wav",
+    "0186.wav"
+  ],
+  "holdout_clips": [
+    {
+      "wav": "0112.wav",
+      "voice": "Irina",
+      "rate": 1,
+      "gt": "отметь кровоточивость",
+      "fp16": "Отметь кровотачивость."
+    },
+    {
+      "wav": "0109.wav",
+      "voice": "Irina",
+      "rate": 2,
+      "gt": "ноль",
+      "fp16": "Ной!"
+    },
+    {
+      "wav": "0106.wav",
+      "voice": "Irina",
+      "rate": 2,
+      "gt": "минус десять",
+      "fp16": "Мину здесь."
+    },
+    {
+      "wav": "0118.wav",
+      "voice": "Irina",
+      "rate": 0,
+      "gt": "пять два",
+      "fp16": "Пять два."
+    },
+    {
+      "wav": "0093.wav",
+      "voice": "Irina",
+      "rate": -2,
+      "gt": "три четыре пять",
+      "fp16": "3,4,5"
+    },
+    {
+      "wav": "0263.wav",
+      "voice": "Zira",
+      "rate": 1,
+      "gt": "mark bleeding",
+      "fp16": "Mark Bleeding"
+    },
+    {
+      "wav": "0260.wav",
+      "voice": "Zira",
+      "rate": 2,
+      "gt": "zero",
+      "fp16": "0."
+    },
+    {
+      "wav": "0257.wav",
+      "voice": "Zira",
+      "rate": 2,
+      "gt": "minus ten",
+      "fp16": "-10."
+    },
+    {
+      "wav": "0269.wav",
+      "voice": "Zira",
+      "rate": 0,
+      "gt": "five two",
+      "fp16": "5-2"
+    },
+    {
+      "wav": "0244.wav",
+      "voice": "Zira",
+      "rate": -2,
+      "gt": "three four five",
+      "fp16": "3, 4, 5."
+    }
+  ],
+  "results": [
+    {
+      "mode": "Baseline_Uncalib_Q4",
+      "size_mb": 17.56,
+      "ratio_vs_fp16": 4.3,
+      "bpp": 3.72,
+      "w_err_all2d": 0.0627,
+      "w_err_emb": 0.1297,
+      "w_err_pos": 0.0523,
+      "w_err_attn": 0.1191,
+      "w_err_mlp": 0.1157,
+      "enc_cos": 0.78599,
+      "mean_kl": 0.8558,
+      "top1_acc": 53.8,
+      "exact_clips": "0/10",
+      "texts": {
+        "0112.wav": "Отмет кроготоч",
+        "0109.wav": "Ну",
+        "0106.wav": "Минус 10",
+        "0118.wav": "Пять два",
+        "0093.wav": "3 или 3 лет",
+        "0263.wav": "Mark bleeding",
+        "0260.wav": "Zero",
+        "0257.wav": "minus 10.",
+        "0269.wav": "five",
+        "0244.wav": "3 4 5"
+      }
+    },
+    {
+      "mode": "Baseline_GPTQ_10MB",
+      "size_mb": 10.87,
+      "ratio_vs_fp16": 6.95,
+      "bpp": 2.3,
+      "w_err_all2d": 0.1585,
+      "w_err_emb": 0.5813,
+      "w_err_pos": 0.0523,
+      "w_err_attn": 0.3491,
+      "w_err_mlp": 0.4017,
+      "enc_cos": 0.91131,
+      "mean_kl": 7.2497,
+      "top1_acc": 19.2,
+      "exact_clips": "0/10",
+      "texts": {
+        "0112.wav": "А tastная нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально нормально",
+        "0109.wav": "Ной 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바� 바�",
+        "0106.wav": "Меносто зн diffic diffic diffic diffic plural plural plural plural plural plural plural plural plural plural plural plural plural plural plural",
+        "0118.wav": "Мойте الم mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais mauvais",
+        "0093.wav": "3 или или или или или или или или или или или или или или или или или или или или или или или",
+        "0263.wav": "greenoe winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning",
+        "0260.wav": "0 giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles giggles",
+        "0257.wav": ">> divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis divis",
+        "0269.wav": "Irerererererererererererererererererererererere",
+        "0244.wav": "34 winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning winning"
+      }
+    },
+    {
+      "mode": "Calib_GLN_13MB",
+      "size_mb": 15.07,
+      "ratio_vs_fp16": 5.01,
+      "bpp": 3.19,
+      "w_err_all2d": 0.0581,
+      "w_err_emb": 0.1587,
+      "w_err_pos": 0.0011,
+      "w_err_attn": 0.1756,
+      "w_err_mlp": 0.259,
+      "enc_cos": 0.95804,
+      "mean_kl": 0.3133,
+      "top1_acc": 76.9,
+      "exact_clips": "2/10",
+      "texts": {
+        "0112.wav": "Отметь кровотачивость.",
+        "0109.wav": "Ной.",
+        "0106.wav": "Мину здесь",
+        "0118.wav": "Петь два.",
+        "0093.wav": "3.",
+        "0263.wav": "Mark Bleeding.",
+        "0260.wav": "0.",
+        "0257.wav": "- 10.",
+        "0269.wav": "5",
+        "0244.wav": "3x4-5"
+      }
+    },
+    {
+      "mode": "Calib_GLN_11MB",
+      "size_mb": 13.59,
+      "ratio_vs_fp16": 5.56,
+      "bpp": 2.88,
+      "w_err_all2d": 0.074,
+      "w_err_emb": 0.161,
+      "w_err_pos": 0.0011,
+      "w_err_attn": 0.2692,
+      "w_err_mlp": 0.35,
+      "enc_cos": 0.93408,
+      "mean_kl": 0.4788,
+      "top1_acc": 69.2,
+      "exact_clips": "1/10",
+      "texts": {
+        "0112.wav": "От meet, кровоточи высть.",
+        "0109.wav": "Ной.",
+        "0106.wav": "минус 10.",
+        "0118.wav": "Петь-два.",
+        "0093.wav": "3-3-5",
+        "0263.wav": "Mark Bleeding",
+        "0260.wav": "0",
+        "0257.wav": "- 10",
+        "0269.wav": "5",
+        "0244.wav": "345"
+      }
+    },
+    {
+      "mode": "Calib_GLN_9MB_Ternary",
+      "size_mb": 12.37,
+      "ratio_vs_fp16": 6.1,
+      "bpp": 2.62,
+      "w_err_all2d": 0.0979,
+      "w_err_emb": 0.161,
+      "w_err_pos": 0.0011,
+      "w_err_attn": 0.3533,
+      "w_err_mlp": 0.5084,
+      "enc_cos": 0.91729,
+      "mean_kl": 1.6023,
+      "top1_acc": 50.0,
+      "exact_clips": "1/10",
+      "texts": {
+        "0112.wav": "Отмот.",
+        "0109.wav": "Ной!",
+        "0106.wav": "- - - - - - - - - - - - - - - - - - - - - - - -",
+        "0118.wav": "Пэээээээээээээээээээээээ",
+        "0093.wav": "Ри.",
+        "0263.wav": "My",
+        "0260.wav": "See you",
+        "0257.wav": "- 10",
+        "0269.wav": "\"",
+        "0244.wav": "3. 4. 4. 4. 4. 4. 4. 4. 4. 4. 4. 4."
+      }
+    }
+  ]
+}

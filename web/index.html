@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GLN Whisper-tiny — Pure-C AVX2 Engine</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #131924;
+    --card2: #192231;
+    --border: #253247;
+    --text: #e8eef7;
+    --muted: #8c9cb5;
+    --accent: #4f9cff;
+    --accent2: #22d3ee;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: radial-gradient(circle at top right, #162238 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 24px 20px 48px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; margin-bottom: 22px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .title h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .title p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 999px;
+    padding: 5px 12px; font-size: 12px; color: var(--muted);
+  }
+  .pill b { color: var(--accent2); }
+  .grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+  }
+  .card h2 {
+    font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+  select, button {
+    font: inherit; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card2); color: var(--text); padding: 9px 13px; font-size: 13.5px;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  select:hover, button:hover { border-color: var(--accent); }
+  .btn-primary {
+    background: linear-gradient(135deg, #2563eb, #0ea5e9); border-color: transparent;
+    font-weight: 600; color: #fff;
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-compare {
+    background: linear-gradient(135deg, #059669, #10b981); border-color: transparent;
+    font-weight: 600; color: #fff;
+  }
+  .btn-compare:hover { filter: brightness(1.08); }
+  .btn-rec {
+    background: #2b1820; border-color: #6b2639; color: #fda4af; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn-rec.recording {
+    background: #dc2626; border-color: #ef4444; color: #fff;
+    animation: pulse 1.1s infinite;
+  }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.55); } 50% { box-shadow: 0 0 0 10px rgba(239,68,68,0); } }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: 12px; padding: 18px;
+    text-align: center; background: rgba(25,34,49,0.45); transition: 0.15s;
+    margin-bottom: 14px;
+  }
+  .dropzone.dragover { border-color: var(--accent2); background: rgba(34,211,238,0.08); }
+  .dropzone p { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+  .audio-preview { margin-top: 10px; display: none; align-items: center; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .audio-preview.show { display: flex; }
+  audio { height: 34px; max-width: 100%; }
+
+  .clip-list {
+    display: grid; grid-template-columns: 1fr; gap: 7px; max-height: 330px; overflow-y: auto;
+    padding-right: 4px;
+  }
+  .clip-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; border-radius: 10px; background: var(--card2);
+    border: 1px solid transparent; cursor: pointer; transition: 0.15s;
+  }
+  .clip-item:hover { border-color: var(--border); background: #1f2b3f; }
+  .clip-item.active { border-color: var(--accent); background: #1a2942; }
+  .clip-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .clip-gt { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .clip-sub { font-size: 11.5px; color: var(--muted); }
+  .badge {
+    font-size: 11px; padding: 2px 7px; border-radius: 6px; font-weight: 600; flex-shrink: 0;
+    background: #223047; color: #93c5fd;
+  }
+  .badge.unseen { background: #1b362d; color: var(--green); }
+  .empty-box {
+    color: var(--muted); font-size: 13px; line-height: 1.55; padding: 14px;
+    background: rgba(25,34,49,0.45); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .empty-box code { color: var(--accent2); font-size: 12px; }
+
+  .results-area { margin-top: 18px; }
+  .result-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .res-card {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+  }
+  .res-card.highlight { border-color: var(--accent2); box-shadow: 0 0 0 1px rgba(34,211,238,0.25); }
+  .res-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+  .res-name { font-weight: 700; font-size: 13.5px; }
+  .res-size { font-size: 11.5px; color: var(--accent2); font-weight: 600; }
+  .res-text {
+    font-size: 17px; font-weight: 600; color: #fff; min-height: 28px;
+    background: rgba(11,14,20,0.65); border-radius: 8px; padding: 10px 12px;
+    margin-bottom: 10px; word-break: break-word; border: 1px solid rgba(255,255,255,0.05);
+  }
+  .res-stats { font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
+  .res-stats span b { color: var(--text); }
+  .bar-wrap { height: 5px; background: #0e141f; border-radius: 99px; overflow: hidden; margin-top: 8px; display: flex; }
+  .bar-mel { background: var(--amber); }
+  .bar-enc { background: var(--accent); }
+  .bar-dec { background: var(--green); }
+  .status-line { font-size: 12.5px; color: var(--muted); margin-top: 10px; min-height: 18px; }
+  .status-line.ok { color: var(--green); }
+  .status-line.err { color: var(--red); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title">
+      <h1>GLN Whisper-tiny · Pure-C AVX2 Engine</h1>
+      <p>Harder-Narasimhan steep-head + packed bubble-64 lattice compression &amp; zero-decompression C inference</p>
+    </div>
+    <div class="pill-row">
+      <div class="pill">Runtime: <b>Standalone C / AVX2</b></div>
+      <div class="pill">Models loaded: <b id="pillCount">...</b></div>
+      <div class="pill">Mode: <b>Zero-Decompression RAM</b></div>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>
+        <span>1. Microphone or Audio File</span>
+        <span id="recTimer" style="color:var(--red);font-weight:700;"></span>
+      </h2>
+
+      <div class="controls">
+        <button id="btnRec" class="btn-rec">● Record Mic</button>
+        <label style="display:inline-block;">
+          <input id="fileInput" type="file" accept="audio/*" style="display:none;" />
+          <button type="button" id="btnUpload">Upload Audio...</button>
+        </label>
+        <select id="langSelect" title="Whisper decoder language token">
+          <option value="en">Language: English (en)</option>
+          <option value="ru">Language: Russian (ru)</option>
+          <option value="de">Language: German (de)</option>
+          <option value="es">Language: Spanish (es)</option>
+          <option value="fr">Language: French (fr)</option>
+          <option value="it">Language: Italian (it)</option>
+          <option value="pt">Language: Portuguese (pt)</option>
+          <option value="pl">Language: Polish (pl)</option>
+          <option value="tr">Language: Turkish (tr)</option>
+          <option value="uk">Language: Ukrainian (uk)</option>
+          <option value="zh">Language: Chinese (zh)</option>
+          <option value="ja">Language: Japanese (ja)</option>
+          <option value="ko">Language: Korean (ko)</option>
+        </select>
+      </div>
+
+      <div class="dropzone" id="dropzone">
+        <p id="activeLabel">Record from your microphone, drag &amp; drop any WAV / MP3 / OGG file, or pick a local clip</p>
+        <div class="audio-preview" id="audioPreview">
+          <audio id="audioPlayer" controls></audio>
+        </div>
+      </div>
+
+      <div class="controls" style="margin-bottom:0;">
+        <select id="modelSelect"></select>
+        <button id="btnRunOne" class="btn-primary" disabled>Transcribe</button>
+        <button id="btnCompare" class="btn-compare" disabled>Compare All</button>
+      </div>
+      <div id="statusLine" class="status-line">Loading available .glnc models...</div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>2. Local Sample Clips</span>
+        <span style="font-size:11px;font-weight:500;">optional --speech-dir</span>
+      </h2>
+      <div class="clip-list" id="clipList"></div>
+    </div>
+  </div>
+
+  <div class="card results-area">
+    <h2>
+      <span>Pure-C Engine Output</span>
+      <span id="gtHint" style="color:var(--accent2);text-transform:none;letter-spacing:0;font-size:12.5px;"></span>
+    </h2>
+    <div id="resultGrid" class="result-grid">
+      <div style="color:var(--muted);font-size:13.5px;padding:12px 4px;">
+        Record a short phrase with <b>Record Mic</b>, drop an audio file, or choose a sample clip, then click <b>Transcribe</b>.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const MODEL_DESCRIPTIONS = {
+  "GLN_Universal_HQ":    { desc: "universal data-free, best for live mic", highlight: true },
+  "Calib_GLN_13MB":      { desc: "calibrated 5x GLN", highlight: true },
+  "Calib_GLN_11MB":      { desc: "calibrated 5.5x GLN", highlight: false },
+  "Baseline_Uncalib_Q4": { desc: "uncalibrated 4-bit baseline", highlight: false },
+  "FP16_Original":       { desc: "uncompressed FP16 reference", highlight: false }
+};
+
+let availableModels = [];
+let currentSource = null;
+let mediaStream = null, audioCtx = null, processor = null, recChunks = [], recStart = 0, recTimerInt = null;
+
+const elClips = document.getElementById("clipList");
+const elStatus = document.getElementById("statusLine");
+const elLabel = document.getElementById("activeLabel");
+const elPreview = document.getElementById("audioPreview");
+const elPlayer = document.getElementById("audioPlayer");
+const elLang = document.getElementById("langSelect");
+const elModel = document.getElementById("modelSelect");
+const elRunOne = document.getElementById("btnRunOne");
+const elCompare = document.getElementById("btnCompare");
+const elResGrid = document.getElementById("resultGrid");
+const elGtHint = document.getElementById("gtHint");
+const elRec = document.getElementById("btnRec");
+const elRecTimer = document.getElementById("recTimer");
+const elPillCount = document.getElementById("pillCount");
+
+function setStatus(msg, cls = "") {
+  elStatus.textContent = msg;
+  elStatus.className = "status-line " + cls;
+}
+
+function setBusy(b) {
+  const ready = availableModels.length > 0 && !!currentSource;
+  elRunOne.disabled = b || !ready;
+  elCompare.disabled = b || !ready || availableModels.length < 2;
+}
+
+function encodeWav16k(samples) {
+  const n = samples.length;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); writeStr(8, "WAVE");
+  writeStr(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  writeStr(36, "data"); v.setUint32(40, n * 2, true);
+  let off = 44;
+  for (let i = 0; i < n; i++, off += 2) {
+    let s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(off, s < 0 ? s * 32768 : s * 32767, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function resampleTo16kWav(arrayBuf) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+  await ctx.close();
+  const targetLen = Math.max(1, Math.round(decoded.duration * 16000));
+  const offCtx = new OfflineAudioContext(1, targetLen, 16000);
+  const src = offCtx.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offCtx.destination);
+  src.start(0);
+  const rendered = await offCtx.startRendering();
+  return encodeWav16k(rendered.getChannelData(0));
+}
+
+async function init() {
+  const [mResp, cResp] = await Promise.all([fetch("/api/models"), fetch("/api/clips")]);
+  availableModels = await mResp.json();
+  const clips = await cResp.json();
+
+  elModel.innerHTML = "";
+  if (availableModels.length === 0) {
+    elPillCount.textContent = "0 (.glnc missing)";
+    const opt = document.createElement("option");
+    opt.textContent = "No .glnc models found in ./models";
+    elModel.appendChild(opt);
+    elCompare.style.display = "none";
+    setStatus("Place .glnc files into ./models (download from GitHub Releases or run scripts/compress_gln.py).", "err");
+  } else {
+    elPillCount.textContent = `${availableModels.length} .glnc`;
+    availableModels.forEach(m => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const meta = MODEL_DESCRIPTIONS[m.id];
+      opt.textContent = meta ? `${m.id} — ${m.size_mb.toFixed(2)} MB (${meta.desc})` : `${m.id} — ${m.size_mb.toFixed(2)} MB`;
+      elModel.appendChild(opt);
+    });
+    if (availableModels.length > 1) {
+      elCompare.textContent = `Compare all ${availableModels.length} models`;
+      elCompare.style.display = "";
+    } else {
+      elCompare.style.display = "none";
+    }
+    setStatus("Ready. Record from your microphone, drop an audio file, or pick a clip.", "ok");
+  }
+
+  elClips.innerHTML = "";
+  if (clips.length === 0) {
+    elClips.innerHTML = `
+      <div class="empty-box">
+        No local clips loaded.<br><br>
+        Use <b>Record Mic</b> or <b>Upload Audio</b> on the left — audio is resampled to 16 kHz mono WAV right in your browser.<br><br>
+        To browse a local folder of WAVs here, start the server with:<br>
+        <code>python web/web_app.py --speech-dir /path/to/wavs</code>
+      </div>`;
+  } else {
+    clips.forEach((c, idx) => {
+      const div = document.createElement("div");
+      div.className = "clip-item";
+      const isUnseen = c.voice === "Zira";
+      div.innerHTML = `
+        <div class="clip-meta">
+          <div class="clip-gt">${c.text}</div>
+          <div class="clip-sub">${c.wav} · ${(c.lang || "en").toUpperCase()} · ${c.voice || "wav"}</div>
+        </div>
+        <span class="badge ${isUnseen ? "unseen" : ""}">${isUnseen ? "unseen voice" : (c.lang || "en").toUpperCase()}</span>
+      `;
+      div.onclick = () => selectClip(c, div);
+      elClips.appendChild(div);
+      if (idx === 0) selectClip(c, div);
+    });
+  }
+  setBusy(false);
+}
+
+function selectClip(c, divEl) {
+  document.querySelectorAll(".clip-item").forEach(x => x.classList.remove("active"));
+  if (divEl) divEl.classList.add("active");
+  currentSource = { type: "clip", wav: c.wav, gt: c.text, lang: c.lang || "en" };
+  if ([...elLang.options].some(o => o.value === currentSource.lang)) elLang.value = currentSource.lang;
+  elLabel.innerHTML = `Selected clip: <b>${c.wav}</b> — "${c.text}"`;
+  elPlayer.src = `/api/audio/${encodeURIComponent(c.wav)}`;
+  elPreview.classList.add("show");
+  elGtHint.textContent = `Reference text: "${c.text}"`;
+  setBusy(false);
+}
+
+function renderResults(items) {
+  elResGrid.innerHTML = "";
+  for (const r of items) {
+    const meta = MODEL_DESCRIPTIONS[r.model] || { highlight: false };
+    const tot = Math.max(1, r.total_ms || 1);
+    const pMel = Math.round(100 * (r.mel_ms || 0) / tot);
+    const pEnc = Math.round(100 * (r.enc_ms || 0) / tot);
+    const pDec = Math.max(1, 100 - pMel - pEnc);
+    const card = document.createElement("div");
+    card.className = "res-card" + (meta.highlight ? " highlight" : "");
+    card.innerHTML = `
+      <div class="res-head">
+        <span class="res-name">${r.model}</span>
+        <span class="res-size">${(r.size_mb || 0).toFixed(2)} MB</span>
+      </div>
+      <div class="res-text">${(r.text || "<empty>").replace(/</g, "&lt;")}</div>
+      <div class="res-stats">
+        <span>Total: <b>${r.total_ms.toFixed(0)} ms</b></span>
+        <span>mel: <b>${r.mel_ms.toFixed(0)}</b></span>
+        <span>enc: <b>${r.enc_ms.toFixed(0)}</b></span>
+        <span>dec: <b>${r.dec_ms.toFixed(0)}</b></span>
+        <span>tokens: <b>${r.tokens}</b></span>
+      </div>
+      <div class="bar-wrap" title="mel / enc / dec">
+        <div class="bar-mel" style="width:${pMel}%"></div>
+        <div class="bar-enc" style="width:${pEnc}%"></div>
+        <div class="bar-dec" style="width:${pDec}%"></div>
+      </div>
+    `;
+    elResGrid.appendChild(card);
+  }
+}
+
+async function runInference(compareAll) {
+  if (!currentSource || availableModels.length === 0) return;
+  setBusy(true);
+  const lang = elLang.value;
+  const models = compareAll ? availableModels.map(m => m.id) : [elModel.value];
+  setStatus(compareAll ? `Running all ${models.length} models in Pure C...` : `Running ${elModel.value} in Pure C...`);
+
+  try {
+    let resp;
+    if (currentSource.type === "clip") {
+      resp = await fetch("/api/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wav: currentSource.wav, lang, models })
+      });
+    } else {
+      const qs = new URLSearchParams({ lang, models: models.join(",") });
+      resp = await fetch("/api/transcribe_upload?" + qs.toString(), {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: currentSource.blob
+      });
+    }
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || "HTTP " + resp.status);
+    renderResults(data.results);
+    const fastest = Math.min(...data.results.map(x => x.total_ms));
+    setStatus(`Done! Fastest inference: ${fastest.toFixed(0)} ms (Pure C AVX2).`, "ok");
+  } catch (e) {
+    setStatus("Error: " + e.message, "err");
+  } finally {
+    setBusy(false);
+  }
+}
+
+elRunOne.onclick = () => runInference(false);
+elCompare.onclick = () => runInference(true);
+
+async function handleFile(file) {
+  if (!file) return;
+  setStatus("Decoding and resampling audio to 16 kHz mono WAV...");
+  try {
+    const ab = await file.arrayBuffer();
+    const wavBlob = await resampleTo16kWav(ab);
+    document.querySelectorAll(".clip-item").forEach(x => x.classList.remove("active"));
+    currentSource = { type: "wavBytes", blob: wavBlob, name: file.name };
+    elLabel.innerHTML = `Uploaded file: <b>${file.name}</b> (16 kHz WAV ready)`;
+    elPlayer.src = URL.createObjectURL(wavBlob);
+    elPreview.classList.add("show");
+    elGtHint.textContent = "Uploaded file";
+    setBusy(false);
+    setStatus("Audio ready — click Transcribe.", "ok");
+  } catch (e) {
+    setStatus("Failed to decode audio: " + e.message, "err");
+  }
+}
+
+document.getElementById("btnUpload").onclick = () => document.getElementById("fileInput").click();
+document.getElementById("fileInput").onchange = e => handleFile(e.target.files[0]);
+
+const dz = document.getElementById("dropzone");
+dz.ondragover = e => { e.preventDefault(); dz.classList.add("dragover"); };
+dz.ondragleave = () => dz.classList.remove("dragover");
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove("dragover"); handleFile(e.dataTransfer.files[0]); };
+
+elRec.onclick = async () => {
+  if (mediaStream) {
+    clearInterval(recTimerInt);
+    elRecTimer.textContent = "";
+    elRec.classList.remove("recording");
+    elRec.textContent = "● Record Mic";
+    processor.disconnect();
+    mediaStream.getTracks().forEach(t => t.stop());
+    const sr = audioCtx.sampleRate;
+    await audioCtx.close();
+    mediaStream = null;
+
+    const totalLen = recChunks.reduce((a, b) => a + b.length, 0);
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (const ch of recChunks) { merged.set(ch, off); off += ch.length; }
+    recChunks = [];
+
+    const outLen = Math.max(1, Math.round(merged.length * 16000 / sr));
+    const offCtx = new OfflineAudioContext(1, outLen, 16000);
+    const buf = offCtx.createBuffer(1, merged.length, sr);
+    buf.copyToChannel(merged, 0);
+    const src = offCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(offCtx.destination);
+    src.start(0);
+    const rendered = await offCtx.startRendering();
+    const wavBlob = encodeWav16k(rendered.getChannelData(0));
+
+    document.querySelectorAll(".clip-item").forEach(x => x.classList.remove("active"));
+    currentSource = { type: "wavBytes", blob: wavBlob, name: "mic.wav" };
+    elLabel.innerHTML = `Recorded from microphone (<b>${rendered.duration.toFixed(1)} s</b>, 16 kHz WAV)`;
+    elPlayer.src = URL.createObjectURL(wavBlob);
+    elPreview.classList.add("show");
+    elGtHint.textContent = "Microphone recording";
+    setBusy(false);
+    await runInference(availableModels.length > 1);
+    return;
+  }
+
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    recChunks = [];
+    processor.onaudioprocess = e => recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(processor);
+    processor.connect(audioCtx.destination);
+    recStart = Date.now();
+    elRec.classList.add("recording");
+    elRec.textContent = "■ Stop Recording";
+    setStatus("Recording... speak and click Stop Recording.");
+    recTimerInt = setInterval(() => {
+      elRecTimer.textContent = ((Date.now() - recStart) / 1000).toFixed(1) + " s";
+    }, 100);
+  } catch (e) {
+    setStatus("Microphone access denied: " + e.message, "err");
+  }
+};
+
+init();
+</script>
+</body>
+</html>

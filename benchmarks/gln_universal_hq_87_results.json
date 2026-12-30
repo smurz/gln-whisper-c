@@ -1,0 +1,251 @@
+{
+  "name": "GLN_Universal_HQ",
+  "xz_mb": 21.02,
+  "glnc_mb": 22.14,
+  "resident_ram_mb": 21.53,
+  "ram_vs_fp16": 3.51,
+  "ram_vs_fp32": 7.01,
+  "w_err": {
+    "all_2d": 0.02136,
+    "token_emb": 0.06642,
+    "pos_emb": 0.00093,
+    "attn": 0.04206,
+    "mlp": 0.09104
+  },
+  "ram_buckets_mb": {
+    "enc_pos": 0.0,
+    "dec_pos": 0.04,
+    "token_emb": 9.763,
+    "attn": 5.562,
+    "mlp": 5.783,
+    "conv_1d": 0.386
+  },
+  "overall": {
+    "n": 87,
+    "enc_cos": 0.97446,
+    "mean_kl": 0.1587,
+    "top1_pct": 84.0,
+    "cer_vs_fp16_pct": 20.4,
+    "norm_exact_pct": 59.8,
+    "exact_pct": 46.0,
+    "clean_eot_pct": 100.0,
+    "tokens_eval": 445
+  },
+  "by_subgroup": {
+    "en_David": {
+      "n": 29,
+      "enc_cos": 0.97513,
+      "mean_kl": 0.1076,
+      "top1_pct": 84.4,
+      "cer_vs_fp16_pct": 10.6,
+      "norm_exact_pct": 69.0,
+      "exact_pct": 51.7,
+      "clean_eot_pct": 100.0,
+      "tokens_eval": 128
+    },
+    "en_Zira": {
+      "n": 29,
+      "enc_cos": 0.97466,
+      "mean_kl": 0.1,
+      "top1_pct": 89.1,
+      "cer_vs_fp16_pct": 6.3,
+      "norm_exact_pct": 75.9,
+      "exact_pct": 58.6,
+      "clean_eot_pct": 100.0,
+      "tokens_eval": 129
+    },
+    "ru_Irina": {
+      "n": 29,
+      "enc_cos": 0.9736,
+      "mean_kl": 0.2339,
+      "top1_pct": 80.3,
+      "cer_vs_fp16_pct": 38.2,
+      "norm_exact_pct": 34.5,
+      "exact_pct": 27.6,
+      "clean_eot_pct": 100.0,
+      "tokens_eval": 188
+    }
+  },
+  "samples": [
+    {
+      "wav": "0093.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "три четыре пять",
+      "fp16": "3,4,5",
+      "out": "3-3-3-5.",
+      "cos": 0.9693,
+      "kl": 0.553,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0094.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "пять четыре три",
+      "fp16": "5-4.",
+      "out": "5-4-3.",
+      "cos": 0.9741,
+      "kl": 0.159,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0095.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "три три три",
+      "fp16": "3-3-3",
+      "out": "3-3-3",
+      "cos": 0.973,
+      "kl": 0.231,
+      "norm_eq": true,
+      "clean_eot": true
+    },
+    {
+      "wav": "0096.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "ноль один двадцать",
+      "fp16": "01.20",
+      "out": "01-20.",
+      "cos": 0.974,
+      "kl": 0.142,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0097.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "двадцать десять два",
+      "fp16": "22",
+      "out": "Два циктейсиктва.",
+      "cos": 0.9722,
+      "kl": 0.251,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0098.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "двенадцать четыре одиннадцать",
+      "fp16": "Двенадцать четыре один на цить.",
+      "out": "12-4-11.",
+      "cos": 0.9741,
+      "kl": 0.231,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0099.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "шесть пять четыре",
+      "fp16": "654.",
+      "out": "654.",
+      "cos": 0.9736,
+      "kl": 0.06,
+      "norm_eq": true,
+      "clean_eot": true
+    },
+    {
+      "wav": "0100.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "два два один",
+      "fp16": "2-2 один.",
+      "out": "2-1.",
+      "cos": 0.9739,
+      "kl": 0.368,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0101.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "пятнадцать шестнадцать семнадцать",
+      "fp16": "15-16-17.",
+      "out": "15-16-17.",
+      "cos": 0.9747,
+      "kl": 0.133,
+      "norm_eq": true,
+      "clean_eot": true
+    },
+    {
+      "wav": "0102.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "один двадцать один",
+      "fp16": "Один 21.",
+      "out": "1, 21.",
+      "cos": 0.9747,
+      "kl": 0.237,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0103.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "пять три четыре",
+      "fp16": "Петри 4",
+      "out": "Петри четыре.",
+      "cos": 0.9734,
+      "kl": 0.387,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0104.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "десять десять десять",
+      "fp16": "10, 10, 10.",
+      "out": "10, 10, 10.",
+      "cos": 0.9741,
+      "kl": 0.141,
+      "norm_eq": true,
+      "clean_eot": true
+    },
+    {
+      "wav": "0105.wav",
+      "sg": "ru_Irina",
+      "family": "triple",
+      "gt": "запиши три четыре пять",
+      "fp16": "Запишет 3,4,5.",
+      "out": "Запишет 3-4-5.",
+      "cos": 0.972,
+      "kl": 0.181,
+      "norm_eq": false,
+      "clean_eot": true
+    },
+    {
+      "wav": "0106.wav",
+      "sg": "ru_Irina",
+      "family": "negative",
+      "gt": "минус десять",
+      "fp16": "Мину здесь.",
+      "out": "Мину здесь.",
+      "cos": 0.9741,
+      "kl": 0.216,
+      "norm_eq": true,
+      "clean_eot": true
+    },
+    {
+      "wav": "0107.wav",
+      "sg": "ru_Irina",
+      "family": "negative",
+      "gt": "минус три",
+      "fp16": "Медустрее.",
+      "out": "Медустрев.",
+      "cos": 0.9746,
+      "kl": 0.281,
+      "norm_eq": false,
+      "clean_eot": true
+    }
+  ]
+}

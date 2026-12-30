@@ -1,0 +1,16 @@
+THIRD-PARTY NOTICES
+
+1. OpenAI Whisper (MIT License)
+   The upstream Whisper-tiny model weights (`tiny.pt`), Mel filterbank (`mel_filters.npz`),
+   and BPE vocabulary (`multilingual.tiktoken`) used to produce the compressed `.glnc`
+   release artifacts are derived from OpenAI Whisper:
+   https://github.com/openai/whisper
+   Copyright (c) 2022 OpenAI — Licensed under the MIT License.
+
+2. Mathematical Inspiration
+   The structural decomposition mechanisms explored in this repository (Harder-Narasimhan
+   steep-head/flat-tail splitting, local bubble quantization, analytic positional flows,
+   and planar tensor-cut diagnostics) were inspired by studying the Lean 4 codebase in
+   https://github.com/constantterm/gln (`GaussianModel/Foundations`).
+   This repository is an independent empirical ML compression & C runtime project and makes
+   no claim regarding the formal verification status of `constantterm/gln`.

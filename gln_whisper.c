@@ -1,0 +1,1669 @@
+/*
+ * gln_whisper.c — Standalone Pure-C AVX2/FMA/F16C Multi-Threaded Engine for GLN-Compressed Whisper-tiny
+ *
+ * ZERO external dependencies (standard C + AVX2/FMA/F16C intrinsics + Win32 threads / POSIX pthreads).
+ * Loads flat binary `.glnc` file directly into one 64-byte aligned buffer and runs full Whisper-tiny
+ * inference (WAV -> STFT Log-Mel -> 4-layer Encoder -> KV-cached 4-layer Decoder -> UTF-8 text)
+ * WITHOUT ever decompressing the compressed weights into full FP16/FP32 matrices in RAM.
+ *
+ * Build on Windows (MSVC x64):
+ *   build.bat
+ * Build on Linux / macOS (x86_64 with AVX2 + FMA + F16C):
+ *   make   (or: gcc -O3 -march=native -mavx2 -mfma -mf16c gln_whisper.c -lm -lpthread -o gln_whisper)
+ */
+#define _CRT_SECURE_NO_WARNINGS
+#include <immintrin.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static double now_ms(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER t;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t);
+    return 1000.0 * (double)t.QuadPart / (double)freq.QuadPart;
+}
+static void *aligned_alloc64(size_t sz) { return _aligned_malloc((sz + 63) & ~(size_t)63, 64); }
+static void aligned_free64(void *p) { _aligned_free(p); }
+#else
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return 1000.0 * (double)ts.tv_sec + 1e-6 * (double)ts.tv_nsec;
+}
+static void *aligned_alloc64(size_t sz) {
+    void *p = NULL;
+    size_t n = (sz + 63) & ~(size_t)63;
+    if (posix_memalign(&p, 64, n ? n : 64) != 0) return NULL;
+    return p;
+}
+static void aligned_free64(void *p) { free(p); }
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* =========================================================================
+ * 0. Lightweight Persistent Spin-Wait Thread Pool (Win32 + POSIX pthreads)
+ *    - <1 us wakeup during active inference, 0% CPU when idle (--serve mode)
+ * ========================================================================= */
+typedef void (*ParallelFn)(int tid, int start, int end, void *ctx);
+
+#define MAX_THREADS 32
+
+#ifdef _WIN32
+typedef struct {
+    int n_threads;
+    HANDLE handles[MAX_THREADS];
+    SRWLOCK lock;
+    CONDITION_VARIABLE cv_start;
+    ParallelFn fn;
+    void *ctx;
+    int total_items;
+    volatile LONG next_idx;
+    int chunk_size;
+    volatile LONG gen;
+    volatile LONG active_workers;
+    volatile LONG sleeping_workers;
+    volatile LONG shutdown;
+} ThreadPool;
+
+static ThreadPool g_tp;
+
+static void tp_run_worker_body(int tid) {
+    ParallelFn fn = g_tp.fn;
+    void *ctx = g_tp.ctx;
+    int total = g_tp.total_items;
+    int chunk = g_tp.chunk_size;
+    for (;;) {
+        LONG end = InterlockedAdd(&g_tp.next_idx, chunk);
+        LONG start = end - chunk;
+        if (start >= total) break;
+        if (end > total) end = total;
+        fn(tid, (int)start, (int)end, ctx);
+    }
+}
+
+static DWORD WINAPI tp_worker_proc(LPVOID arg) {
+    int tid = (int)(intptr_t)arg;
+    LONG my_gen = 0;
+    for (;;) {
+        int spins = 0;
+        while (g_tp.gen == my_gen && !g_tp.shutdown) {
+            if (spins < 100000) {
+                ++spins;
+                _mm_pause();
+            } else {
+                AcquireSRWLockExclusive(&g_tp.lock);
+                InterlockedIncrement(&g_tp.sleeping_workers);
+                if (g_tp.gen == my_gen && !g_tp.shutdown) {
+                    SleepConditionVariableSRW(&g_tp.cv_start, &g_tp.lock, 50, 0);
+                }
+                InterlockedDecrement(&g_tp.sleeping_workers);
+                ReleaseSRWLockExclusive(&g_tp.lock);
+            }
+        }
+        if (g_tp.shutdown) return 0;
+        my_gen = g_tp.gen;
+        tp_run_worker_body(tid);
+        InterlockedDecrement(&g_tp.active_workers);
+    }
+}
+
+static void tp_init(int n_threads) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int hw = (int)si.dwNumberOfProcessors;
+    if (n_threads <= 0) n_threads = hw > 16 ? 16 : hw;
+    if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
+    if (n_threads < 1) n_threads = 1;
+    memset(&g_tp, 0, sizeof(g_tp));
+    g_tp.n_threads = n_threads;
+    InitializeSRWLock(&g_tp.lock);
+    InitializeConditionVariable(&g_tp.cv_start);
+    for (int i = 1; i < n_threads; ++i) {
+        g_tp.handles[i] = CreateThread(NULL, 0, tp_worker_proc, (LPVOID)(intptr_t)i, 0, NULL);
+    }
+}
+
+static void tp_parallel_for(int n_items, int chunk, ParallelFn fn, void *ctx) {
+    if (n_items <= 0) return;
+    if (g_tp.n_threads <= 1 || n_items <= chunk) {
+        fn(0, 0, n_items, ctx);
+        return;
+    }
+    g_tp.fn = fn;
+    g_tp.ctx = ctx;
+    g_tp.total_items = n_items;
+    g_tp.chunk_size = chunk > 0 ? chunk : 1;
+    g_tp.next_idx = 0;
+    g_tp.active_workers = g_tp.n_threads - 1;
+    _ReadWriteBarrier();
+    InterlockedIncrement(&g_tp.gen);
+    if (g_tp.sleeping_workers > 0) {
+        AcquireSRWLockExclusive(&g_tp.lock);
+        WakeAllConditionVariable(&g_tp.cv_start);
+        ReleaseSRWLockExclusive(&g_tp.lock);
+    }
+    tp_run_worker_body(0);
+    while (g_tp.active_workers > 0) _mm_pause();
+}
+
+static void tp_destroy(void) {
+    if (g_tp.n_threads <= 1) return;
+    AcquireSRWLockExclusive(&g_tp.lock);
+    g_tp.shutdown = 1;
+    WakeAllConditionVariable(&g_tp.cv_start);
+    ReleaseSRWLockExclusive(&g_tp.lock);
+    for (int i = 1; i < g_tp.n_threads; ++i) {
+        if (g_tp.handles[i]) {
+            WaitForSingleObject(g_tp.handles[i], INFINITE);
+            CloseHandle(g_tp.handles[i]);
+        }
+    }
+}
+#else
+typedef struct {
+    int n_threads;
+    pthread_t handles[MAX_THREADS];
+    pthread_mutex_t lock;
+    pthread_cond_t cv_start;
+    ParallelFn fn;
+    void *ctx;
+    int total_items;
+    volatile int next_idx;
+    int chunk_size;
+    volatile int gen;
+    volatile int active_workers;
+    volatile int sleeping_workers;
+    volatile int shutdown;
+} ThreadPool;
+
+static ThreadPool g_tp;
+
+static void tp_run_worker_body(int tid) {
+    ParallelFn fn = g_tp.fn;
+    void *ctx = g_tp.ctx;
+    int total = g_tp.total_items;
+    int chunk = g_tp.chunk_size;
+    for (;;) {
+        int start = __sync_fetch_and_add(&g_tp.next_idx, chunk);
+        if (start >= total) break;
+        int end = start + chunk;
+        if (end > total) end = total;
+        fn(tid, start, end, ctx);
+    }
+}
+
+static void *tp_worker_proc(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    int my_gen = 0;
+    for (;;) {
+        int spins = 0;
+        while (__atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE) == my_gen && !g_tp.shutdown) {
+            if (spins < 100000) {
+                ++spins;
+                _mm_pause();
+            } else {
+                pthread_mutex_lock(&g_tp.lock);
+                __sync_fetch_and_add(&g_tp.sleeping_workers, 1);
+                if (__atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE) == my_gen && !g_tp.shutdown) {
+                    pthread_cond_wait(&g_tp.cv_start, &g_tp.lock);
+                }
+                __sync_fetch_and_sub(&g_tp.sleeping_workers, 1);
+                pthread_mutex_unlock(&g_tp.lock);
+            }
+        }
+        if (g_tp.shutdown) return NULL;
+        my_gen = __atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE);
+        tp_run_worker_body(tid);
+        __sync_fetch_and_sub(&g_tp.active_workers, 1);
+    }
+}
+
+static void tp_init(int n_threads) {
+    long hw = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_threads <= 0) n_threads = (hw > 16) ? 16 : (int)(hw > 0 ? hw : 4);
+    if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
+    if (n_threads < 1) n_threads = 1;
+    memset(&g_tp, 0, sizeof(g_tp));
+    g_tp.n_threads = n_threads;
+    pthread_mutex_init(&g_tp.lock, NULL);
+    pthread_cond_init(&g_tp.cv_start, NULL);
+    for (int i = 1; i < n_threads; ++i) {
+        pthread_create(&g_tp.handles[i], NULL, tp_worker_proc, (void *)(intptr_t)i);
+    }
+}
+
+static void tp_parallel_for(int n_items, int chunk, ParallelFn fn, void *ctx) {
+    if (n_items <= 0) return;
+    if (g_tp.n_threads <= 1 || n_items <= chunk) {
+        fn(0, 0, n_items, ctx);
+        return;
+    }
+    g_tp.fn = fn;
+    g_tp.ctx = ctx;
+    g_tp.total_items = n_items;
+    g_tp.chunk_size = chunk > 0 ? chunk : 1;
+    g_tp.next_idx = 0;
+    g_tp.active_workers = g_tp.n_threads - 1;
+    __atomic_add_fetch(&g_tp.gen, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_tp.sleeping_workers, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&g_tp.lock);
+        pthread_cond_broadcast(&g_tp.cv_start);
+        pthread_mutex_unlock(&g_tp.lock);
+    }
+    tp_run_worker_body(0);
+    while (__atomic_load_n(&g_tp.active_workers, __ATOMIC_ACQUIRE) > 0) _mm_pause();
+}
+
+static void tp_destroy(void) {
+    if (g_tp.n_threads <= 1) return;
+    pthread_mutex_lock(&g_tp.lock);
+    g_tp.shutdown = 1;
+    pthread_cond_broadcast(&g_tp.cv_start);
+    pthread_mutex_unlock(&g_tp.lock);
+    for (int i = 1; i < g_tp.n_threads; ++i) pthread_join(g_tp.handles[i], NULL);
+    pthread_cond_destroy(&g_tp.cv_start);
+    pthread_mutex_destroy(&g_tp.lock);
+}
+#endif
+
+/* =========================================================================
+ * 1. Binary Format (.glnc) & Lookup Tables
+ * ========================================================================= */
+enum {
+    KIND_FP16_RAW = 0,
+    KIND_SINUSOID = 1,
+    KIND_HN_HEAD_ONLY = 2,
+    KIND_PACKED_BLAT = 3,
+    KIND_PACKED_HN_SPLIT = 4
+};
+
+enum {
+    SCH_TRIT5 = 0,
+    SCH_QUINT3 = 1,
+    SCH_BIT3 = 2,
+    SCH_BIT4 = 3,
+    SCH_BIT5 = 4
+};
+
+static const int BYTES_PER_BUBBLE[5] = {13, 22, 24, 32, 40};
+
+#pragma pack(push, 1)
+typedef struct {
+    char magic[4];
+    uint32_t version;
+    uint32_t n_tensors;
+    uint32_t n_vocab;
+    uint32_t n_mels;
+    uint32_t audio_ctx;
+    uint32_t audio_state;
+    uint32_t audio_head;
+    uint32_t audio_layer;
+    uint32_t text_ctx;
+    uint32_t text_layer;
+    uint64_t mel_offset;
+    uint64_t vocab_offset;
+    uint32_t reserved;
+} GlncHeader;
+
+typedef struct {
+    char name[64];
+    uint32_t kind, d0, d1, d2, r, bs, scheme, pad;
+    uint64_t data_offset, data_bytes;
+    uint8_t reserved[16];
+} GlncTensorDir;
+#pragma pack(pop)
+
+static int8_t LUT_TRIT5[256][5];
+static uint64_t LUT_TRIT5_U64[256];
+static int8_t LUT_QUINT3[256][3];
+static uint32_t LUT_QUINT3_U32[256];
+
+static void init_luts(void) {
+    memset(LUT_TRIT5, 0, sizeof(LUT_TRIT5));
+    memset(LUT_TRIT5_U64, 0, sizeof(LUT_TRIT5_U64));
+    memset(LUT_QUINT3, 0, sizeof(LUT_QUINT3));
+    memset(LUT_QUINT3_U32, 0, sizeof(LUT_QUINT3_U32));
+    for (int i = 0; i < 243; ++i) {
+        int v = i;
+        uint8_t tmp[8] = {0};
+        for (int j = 0; j < 5; ++j) {
+            int8_t d = (int8_t)((v % 3) - 1);
+            LUT_TRIT5[i][j] = d;
+            tmp[j] = (uint8_t)d;
+            v /= 3;
+        }
+        memcpy(&LUT_TRIT5_U64[i], tmp, 8);
+    }
+    for (int i = 0; i < 125; ++i) {
+        int v = i;
+        uint8_t tmp[4] = {0};
+        for (int j = 0; j < 3; ++j) {
+            int8_t d = (int8_t)((v % 5) - 2);
+            LUT_QUINT3[i][j] = d;
+            tmp[j] = (uint8_t)d;
+            v /= 5;
+        }
+        memcpy(&LUT_QUINT3_U32[i], tmp, 4);
+    }
+}
+
+static inline __m256 exp256_ps(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-87.33654475f);
+    const __m256 hi = _mm256_set1_ps(88.3762626647949f);
+    x = _mm256_max_ps(lo, _mm256_min_ps(hi, x));
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm256_fnmadd_ps(fx, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    __m256i emm0 = _mm256_add_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(0x7f));
+    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(emm0, 23));
+    return _mm256_mul_ps(p, pow2n);
+}
+
+static inline __m256 gelu256_ps(__m256 x) {
+    const __m256 inv_sqrt2 = _mm256_set1_ps(0.7071067811865475244f);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    __m256 z = _mm256_mul_ps(x, inv_sqrt2);
+    __m256 sign = _mm256_and_ps(z, sign_mask);
+    __m256 az = _mm256_andnot_ps(sign_mask, z);
+    __m256 t = _mm256_div_ps(one, _mm256_fmadd_ps(_mm256_set1_ps(0.3275911f), az, one));
+    __m256 poly = _mm256_set1_ps(1.061405429f);
+    poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-1.453152027f));
+    poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(1.421413741f));
+    poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-0.284496736f));
+    poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(0.254829592f));
+    poly = _mm256_mul_ps(poly, t);
+    __m256 neg_z2 = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(az, az));
+    __m256 erf_az = _mm256_fnmadd_ps(poly, exp256_ps(neg_z2), one);
+    __m256 erf_z = _mm256_or_ps(erf_az, sign);
+    return _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf_z)));
+}
+
+static inline float fp16_to_f32(uint16_t h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+}
+
+typedef struct {
+    uint32_t kind, d0, d1, d2, r, bs, scheme, pad;
+    const uint8_t *raw;
+    const uint16_t *A_scale_fp16;
+    const int8_t   *A_Q;
+    const uint16_t *B_scale_fp16;
+    const int8_t   *B_Q;
+    const uint16_t *step_fp16;
+    const uint8_t  *packed;
+    float *f32_1d;
+    float sin_base;
+} TensorView;
+
+static inline size_t align_up(size_t x, size_t a) { return (x + a - 1) & ~(a - 1); }
+
+static void parse_tensor_view(TensorView *tv, const GlncTensorDir *dir, const uint8_t *buf) {
+    memset(tv, 0, sizeof(*tv));
+    tv->kind = dir->kind;
+    tv->d0 = dir->d0; tv->d1 = dir->d1; tv->d2 = dir->d2;
+    tv->r = dir->r; tv->bs = dir->bs; tv->scheme = dir->scheme; tv->pad = dir->pad;
+    tv->raw = buf + dir->data_offset;
+
+    if (tv->kind == KIND_FP16_RAW) {
+        if (tv->d1 == 1 && tv->d2 == 1) {
+            tv->f32_1d = (float *)aligned_alloc64(tv->d0 * sizeof(float));
+            const uint16_t *src = (const uint16_t *)tv->raw;
+            for (uint32_t i = 0; i < tv->d0; ++i) tv->f32_1d[i] = fp16_to_f32(src[i]);
+        }
+    } else if (tv->kind == KIND_SINUSOID) {
+        memcpy(&tv->sin_base, tv->raw, sizeof(float));
+    } else if (tv->kind == KIND_HN_HEAD_ONLY) {
+        size_t sc_bytes = align_up((size_t)tv->r * 2, 4);
+        size_t fa_bytes = sc_bytes + (size_t)tv->r * tv->d0;
+        tv->A_scale_fp16 = (const uint16_t *)tv->raw;
+        tv->A_Q = (const int8_t *)(tv->raw + sc_bytes);
+        tv->B_scale_fp16 = (const uint16_t *)(tv->raw + fa_bytes);
+        tv->B_Q = (const int8_t *)(tv->raw + fa_bytes + sc_bytes);
+    } else if (tv->kind == KIND_PACKED_BLAT) {
+        size_t n_elems = (size_t)tv->d0 * tv->d1 * tv->d2;
+        size_t n_blocks = (n_elems + tv->pad) / tv->bs;
+        size_t st_bytes = align_up(n_blocks * 2, 16);
+        tv->step_fp16 = (const uint16_t *)tv->raw;
+        tv->packed = tv->raw + st_bytes;
+    } else if (tv->kind == KIND_PACKED_HN_SPLIT) {
+        size_t sc_bytes = align_up((size_t)tv->r * 2, 4);
+        size_t fa_bytes = align_up(sc_bytes + (size_t)tv->r * tv->d0, 16);
+        size_t fb_bytes = align_up(sc_bytes + (size_t)tv->r * tv->d1, 16);
+        size_t n_elems = (size_t)tv->d0 * tv->d1;
+        size_t n_blocks = (n_elems + tv->pad) / tv->bs;
+        size_t st_bytes = align_up(n_blocks * 2, 16);
+        tv->A_scale_fp16 = (const uint16_t *)tv->raw;
+        tv->A_Q = (const int8_t *)(tv->raw + sc_bytes);
+        tv->B_scale_fp16 = (const uint16_t *)(tv->raw + fa_bytes);
+        tv->B_Q = (const int8_t *)(tv->raw + fa_bytes + sc_bytes);
+        tv->step_fp16 = (const uint16_t *)(tv->raw + fa_bytes + fb_bytes);
+        tv->packed = tv->raw + fa_bytes + fb_bytes + st_bytes;
+    }
+}
+
+/* =========================================================================
+ * 2. Model Container
+ * ========================================================================= */
+typedef struct {
+    TensorView attn_ln_w, attn_ln_b;
+    TensorView q_w, q_b, k_w, v_w, v_b, out_w, out_b;
+    TensorView cross_ln_w, cross_ln_b;
+    TensorView cq_w, cq_b, ck_w, cv_w, cv_b, cout_w, cout_b;
+    TensorView mlp_ln_w, mlp_ln_b;
+    TensorView mlp0_w, mlp0_b, mlp2_w, mlp2_b;
+} BlockWeights;
+
+typedef struct {
+    uint8_t *file_buf;
+    size_t file_bytes;
+    GlncHeader hdr;
+    const float *mel_filters;
+    const uint32_t *vocab_off;
+    const char *vocab_bytes;
+
+    TensorView conv1_w, conv1_b, conv2_w, conv2_b;
+    TensorView enc_pos, enc_ln_w, enc_ln_b;
+    BlockWeights enc_blocks[4];
+
+    TensorView tok_emb, dec_pos, dec_ln_w, dec_ln_b;
+    BlockWeights dec_blocks[4];
+} WhisperModel;
+
+static const GlncTensorDir *find_dir(const GlncTensorDir *dirs, uint32_t n, const char *name) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (strcmp(dirs[i].name, name) == 0) return &dirs[i];
+    }
+    fprintf(stderr, "FATAL: Missing tensor '%s'\n", name);
+    exit(1);
+}
+
+static TensorView load_tv(const GlncTensorDir *dirs, uint32_t n, const uint8_t *buf, const char *name) {
+    TensorView tv;
+    parse_tensor_view(&tv, find_dir(dirs, n, name), buf);
+    return tv;
+}
+
+static int load_model(WhisperModel *m, const char *path) {
+    memset(m, 0, sizeof(*m));
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Cannot open %s\n", path); return -1; }
+    fseek(f, 0, SEEK_END);
+    m->file_bytes = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    m->file_buf = (uint8_t *)aligned_alloc64(m->file_bytes);
+    if (!m->file_buf || fread(m->file_buf, 1, m->file_bytes, f) != m->file_bytes) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    memcpy(&m->hdr, m->file_buf, sizeof(GlncHeader));
+    if (memcmp(m->hdr.magic, "GLNC", 4) != 0) {
+        fprintf(stderr, "Bad magic in %s\n", path);
+        return -1;
+    }
+
+    const GlncTensorDir *dirs = (const GlncTensorDir *)(m->file_buf + sizeof(GlncHeader));
+    uint32_t nt = m->hdr.n_tensors;
+    const uint8_t *b = m->file_buf;
+
+    m->mel_filters = (const float *)(b + m->hdr.mel_offset);
+    m->vocab_off = (const uint32_t *)(b + m->hdr.vocab_offset);
+    m->vocab_bytes = (const char *)(b + m->hdr.vocab_offset + (size_t)(m->hdr.n_vocab + 1) * sizeof(uint32_t));
+
+    m->conv1_w = load_tv(dirs, nt, b, "encoder.conv1.weight");
+    m->conv1_b = load_tv(dirs, nt, b, "encoder.conv1.bias");
+    m->conv2_w = load_tv(dirs, nt, b, "encoder.conv2.weight");
+    m->conv2_b = load_tv(dirs, nt, b, "encoder.conv2.bias");
+    m->enc_pos = load_tv(dirs, nt, b, "encoder.positional_embedding");
+    m->enc_ln_w = load_tv(dirs, nt, b, "encoder.ln_post.weight");
+    m->enc_ln_b = load_tv(dirs, nt, b, "encoder.ln_post.bias");
+
+    char nm[96];
+    for (int i = 0; i < 4; ++i) {
+        BlockWeights *bw = &m->enc_blocks[i];
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn_ln.weight", i); bw->attn_ln_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn_ln.bias", i);   bw->attn_ln_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.query.weight", i); bw->q_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.query.bias", i);   bw->q_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.key.weight", i);   bw->k_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.value.weight", i); bw->v_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.value.bias", i);   bw->v_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.out.weight", i);   bw->out_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.attn.out.bias", i);     bw->out_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp_ln.weight", i);  bw->mlp_ln_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp_ln.bias", i);    bw->mlp_ln_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp.0.weight", i);   bw->mlp0_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp.0.bias", i);     bw->mlp0_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp.2.weight", i);   bw->mlp2_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "encoder.blocks.%d.mlp.2.bias", i);     bw->mlp2_b = load_tv(dirs, nt, b, nm);
+    }
+
+    m->tok_emb = load_tv(dirs, nt, b, "decoder.token_embedding.weight");
+    m->dec_pos = load_tv(dirs, nt, b, "decoder.positional_embedding");
+    m->dec_ln_w = load_tv(dirs, nt, b, "decoder.ln.weight");
+    m->dec_ln_b = load_tv(dirs, nt, b, "decoder.ln.bias");
+
+    for (int i = 0; i < 4; ++i) {
+        BlockWeights *bw = &m->dec_blocks[i];
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.weight", i); bw->attn_ln_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn_ln.bias", i);   bw->attn_ln_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.weight", i); bw->q_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.query.bias", i);   bw->q_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.key.weight", i);   bw->k_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.weight", i); bw->v_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.value.bias", i);   bw->v_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.weight", i);   bw->out_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.attn.out.bias", i);     bw->out_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.weight", i); bw->cross_ln_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn_ln.bias", i);   bw->cross_ln_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.weight", i); bw->cq_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.query.bias", i);   bw->cq_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.key.weight", i);   bw->ck_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.weight", i); bw->cv_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.value.bias", i);   bw->cv_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.weight", i);   bw->cout_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.cross_attn.out.bias", i);     bw->cout_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.weight", i);  bw->mlp_ln_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp_ln.bias", i);    bw->mlp_ln_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.weight", i);   bw->mlp0_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.0.bias", i);     bw->mlp0_b = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.weight", i);   bw->mlp2_w = load_tv(dirs, nt, b, nm);
+        snprintf(nm, sizeof(nm), "decoder.blocks.%d.mlp.2.bias", i);     bw->mlp2_b = load_tv(dirs, nt, b, nm);
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 3. AVX2 Bubble-64 Unpacking & Fused Dot-Product / GEMM Kernels
+ * ========================================================================= */
+static inline void unpack_bubble64_i8(uint32_t scheme, const uint8_t *src, int8_t *dst) {
+    if (scheme == SCH_TRIT5) {
+        for (int g = 0; g < 13; ++g) memcpy(dst + g * 5, &LUT_TRIT5_U64[src[g]], 8);
+    } else if (scheme == SCH_QUINT3) {
+        for (int g = 0; g < 22; ++g) memcpy(dst + g * 3, &LUT_QUINT3_U32[src[g]], 4);
+    } else if (scheme == SCH_BIT3) {
+        for (int g = 0; g < 8; ++g) {
+            uint32_t b = (uint32_t)src[g * 3] | ((uint32_t)src[g * 3 + 1] << 8) | ((uint32_t)src[g * 3 + 2] << 16);
+            dst[g * 8 + 0] = (int8_t)((b & 7u) - 3);
+            dst[g * 8 + 1] = (int8_t)(((b >> 3) & 7u) - 3);
+            dst[g * 8 + 2] = (int8_t)(((b >> 6) & 7u) - 3);
+            dst[g * 8 + 3] = (int8_t)(((b >> 9) & 7u) - 3);
+            dst[g * 8 + 4] = (int8_t)(((b >> 12) & 7u) - 3);
+            dst[g * 8 + 5] = (int8_t)(((b >> 15) & 7u) - 3);
+            dst[g * 8 + 6] = (int8_t)(((b >> 18) & 7u) - 3);
+            dst[g * 8 + 7] = (int8_t)(((b >> 21) & 7u) - 3);
+        }
+    } else if (scheme == SCH_BIT4) {
+        const __m256i mask = _mm256_set1_epi8(0x0F);
+        const __m256i seven = _mm256_set1_epi8(7);
+        __m256i p = _mm256_loadu_si256((const __m256i *)src);
+        __m256i lo = _mm256_sub_epi8(_mm256_and_si256(p, mask), seven);
+        __m256i hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(p, 4), mask), seven);
+        __m256i a0 = _mm256_unpacklo_epi8(lo, hi);
+        __m256i a1 = _mm256_unpackhi_epi8(lo, hi);
+        __m256i r0 = _mm256_permute2x128_si256(a0, a1, 0x20);
+        __m256i r1 = _mm256_permute2x128_si256(a0, a1, 0x31);
+        _mm256_storeu_si256((__m256i *)dst, r0);
+        _mm256_storeu_si256((__m256i *)(dst + 32), r1);
+    } else {
+        for (int g = 0; g < 8; ++g) {
+            const uint8_t *p = src + g * 5;
+            uint64_t b = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16)
+                       | ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32);
+            for (int j = 0; j < 8; ++j) dst[g * 8 + j] = (int8_t)(((b >> (5 * j)) & 31u) - 15);
+        }
+    }
+}
+
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+static inline float dot64_i8_f32(const int8_t *w64, const float *x64) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int k = 0; k < 64; k += 16) {
+        __m128i w0 = _mm_loadl_epi64((const __m128i *)(w64 + k));
+        __m128i w1 = _mm_loadl_epi64((const __m128i *)(w64 + k + 8));
+        __m256 wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w0));
+        __m256 wf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w1));
+        acc0 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(x64 + k), acc0);
+        acc1 = _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x64 + k + 8), acc1);
+    }
+    return hsum256_ps(_mm256_add_ps(acc0, acc1));
+}
+
+static inline void unpack_row_f32(const TensorView *tv, int row, float *dst, int N) {
+    if (tv->kind == KIND_FP16_RAW) {
+        const uint16_t *src = ((const uint16_t *)tv->raw) + (size_t)row * N;
+        for (int j = 0; j < N; j += 8) {
+            __m128i h = _mm_loadu_si128((const __m128i *)(src + j));
+            _mm256_storeu_ps(dst + j, _mm256_cvtph_ps(h));
+        }
+        return;
+    }
+    int nb_row = N / 64;
+    int bpb = BYTES_PER_BUBBLE[tv->scheme];
+    const uint16_t *st_row = tv->step_fp16 + (size_t)row * nb_row;
+    const uint8_t *pk_row = tv->packed + (size_t)row * nb_row * bpb;
+    int8_t w64[72];
+    for (int b = 0; b < nb_row; ++b) {
+        unpack_bubble64_i8(tv->scheme, pk_row + b * bpb, w64);
+        __m256 sc = _mm256_set1_ps(fp16_to_f32(st_row[b]));
+        float *out = dst + b * 64;
+        for (int k = 0; k < 64; k += 8) {
+            __m128i wi = _mm_loadl_epi64((const __m128i *)(w64 + k));
+            __m256 wf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wi)), sc);
+            _mm256_storeu_ps(out + k, wf);
+        }
+    }
+}
+
+typedef struct {
+    const float *X;
+    const TensorView *W;
+    const float *bias;
+    float *Y;
+    const float *steep_tmp;
+    int M, N, r;
+} GemvCtx;
+
+static void gemv_fp16_worker(int tid, int m0, int m1, void *arg) {
+    (void)tid;
+    GemvCtx *c = (GemvCtx *)arg;
+    const uint16_t *wraw = (const uint16_t *)c->W->raw;
+    int N = c->N;
+    for (int m = m0; m < m1; ++m) {
+        const uint16_t *wr = wraw + (size_t)m * N;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        for (int j = 0; j < N; j += 16) {
+            __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j)));
+            __m256 wf1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j + 8)));
+            acc0 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(c->X + j), acc0);
+            acc1 = _mm256_fmadd_ps(wf1, _mm256_loadu_ps(c->X + j + 8), acc1);
+        }
+        float s = hsum256_ps(_mm256_add_ps(acc0, acc1));
+        c->Y[m] = c->bias ? (s + c->bias[m]) : s;
+    }
+}
+
+static void gemv_packed_worker(int tid, int m0, int m1, void *arg) {
+    (void)tid;
+    GemvCtx *c = (GemvCtx *)arg;
+    const TensorView *W = c->W;
+    int M = c->M, N = c->N, r = c->r;
+    int nb_row = N / 64;
+    int bpb = BYTES_PER_BUBBLE[W->scheme];
+    int8_t w64[72];
+    for (int m = m0; m < m1; ++m) {
+        const uint16_t *st_row = W->step_fp16 + (size_t)m * nb_row;
+        const uint8_t *pk_row = W->packed + (size_t)m * nb_row * bpb;
+        float sum = c->bias ? c->bias[m] : 0.0f;
+        for (int b = 0; b < nb_row; ++b) {
+            unpack_bubble64_i8(W->scheme, pk_row + b * bpb, w64);
+            sum += dot64_i8_f32(w64, c->X + b * 64) * fp16_to_f32(st_row[b]);
+        }
+        c->Y[m] = sum;
+    }
+    if (r > 0) {
+        for (int k = 0; k < r; ++k) {
+            float tk = c->steep_tmp[k];
+            __m256 vtk = _mm256_set1_ps(tk);
+            const int8_t *ak = W->A_Q + (size_t)k * M;
+            int m = m0;
+            for (; m + 7 < m1; m += 8) {
+                __m128i aq = _mm_loadl_epi64((const __m128i *)(ak + m));
+                __m256 af = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aq));
+                __m256 yv = _mm256_loadu_ps(c->Y + m);
+                _mm256_storeu_ps(c->Y + m, _mm256_fmadd_ps(vtk, af, yv));
+            }
+            for (; m < m1; ++m) c->Y[m] += tk * (float)ak[m];
+        }
+    }
+}
+
+typedef struct {
+    const float *X;
+    const TensorView *W;
+    const float *bias;
+    const float *B_f32;
+    float *Y;
+    int T, M, N, r;
+} GemmCtx;
+
+static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
+    (void)tid;
+    GemmCtx *c = (GemmCtx *)arg;
+    int T = c->T, M = c->M, N = c->N, r = c->r;
+    const TensorView *W = c->W;
+    float *W_tile = (float *)aligned_alloc64(16 * (size_t)N * sizeof(float));
+
+    for (int tile = tile0; tile < tile1; ++tile) {
+        int m0 = tile * 16;
+        int bm = (m0 + 16 <= M) ? 16 : (M - m0);
+        for (int i = 0; i < bm; ++i) {
+            float *wi = W_tile + (size_t)i * N;
+            unpack_row_f32(W, m0 + i, wi, N);
+            if (r > 0) {
+                for (int k = 0; k < r; ++k) {
+                    float aik = (float)W->A_Q[(size_t)k * M + (m0 + i)];
+                    __m256 va = _mm256_set1_ps(aik);
+                    const float *bk = c->B_f32 + (size_t)k * N;
+                    for (int j = 0; j < N; j += 8) {
+                        __m256 wv = _mm256_loadu_ps(wi + j);
+                        _mm256_storeu_ps(wi + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(bk + j), wv));
+                    }
+                }
+            }
+        }
+
+        int t = 0;
+        for (; t + 2 < T; t += 3) {
+            const float *x0 = c->X + (size_t)(t + 0) * N;
+            const float *x1 = c->X + (size_t)(t + 1) * N;
+            const float *x2 = c->X + (size_t)(t + 2) * N;
+            float *y0 = c->Y + (size_t)(t + 0) * M + m0;
+            float *y1 = c->Y + (size_t)(t + 1) * M + m0;
+            float *y2 = c->Y + (size_t)(t + 2) * M + m0;
+            int i = 0;
+            for (; i + 3 < bm; i += 4) {
+                const float *w0 = W_tile + (size_t)(i + 0) * N;
+                const float *w1 = W_tile + (size_t)(i + 1) * N;
+                const float *w2 = W_tile + (size_t)(i + 2) * N;
+                const float *w3 = W_tile + (size_t)(i + 3) * N;
+                __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+                __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps(), a23 = _mm256_setzero_ps();
+                for (int j = 0; j < N; j += 8) {
+                    __m256 xv0 = _mm256_loadu_ps(x0 + j);
+                    __m256 xv1 = _mm256_loadu_ps(x1 + j);
+                    __m256 xv2 = _mm256_loadu_ps(x2 + j);
+                    __m256 wv0 = _mm256_loadu_ps(w0 + j);
+                    a00 = _mm256_fmadd_ps(xv0, wv0, a00); a10 = _mm256_fmadd_ps(xv1, wv0, a10); a20 = _mm256_fmadd_ps(xv2, wv0, a20);
+                    __m256 wv1 = _mm256_loadu_ps(w1 + j);
+                    a01 = _mm256_fmadd_ps(xv0, wv1, a01); a11 = _mm256_fmadd_ps(xv1, wv1, a11); a21 = _mm256_fmadd_ps(xv2, wv1, a21);
+                    __m256 wv2 = _mm256_loadu_ps(w2 + j);
+                    a02 = _mm256_fmadd_ps(xv0, wv2, a02); a12 = _mm256_fmadd_ps(xv1, wv2, a12); a22 = _mm256_fmadd_ps(xv2, wv2, a22);
+                    __m256 wv3 = _mm256_loadu_ps(w3 + j);
+                    a03 = _mm256_fmadd_ps(xv0, wv3, a03); a13 = _mm256_fmadd_ps(xv1, wv3, a13); a23 = _mm256_fmadd_ps(xv2, wv3, a23);
+                }
+                float b0 = c->bias ? c->bias[m0 + i + 0] : 0.0f;
+                float b1 = c->bias ? c->bias[m0 + i + 1] : 0.0f;
+                float b2 = c->bias ? c->bias[m0 + i + 2] : 0.0f;
+                float b3 = c->bias ? c->bias[m0 + i + 3] : 0.0f;
+                y0[i + 0] = hsum256_ps(a00) + b0; y0[i + 1] = hsum256_ps(a01) + b1; y0[i + 2] = hsum256_ps(a02) + b2; y0[i + 3] = hsum256_ps(a03) + b3;
+                y1[i + 0] = hsum256_ps(a10) + b0; y1[i + 1] = hsum256_ps(a11) + b1; y1[i + 2] = hsum256_ps(a12) + b2; y1[i + 3] = hsum256_ps(a13) + b3;
+                y2[i + 0] = hsum256_ps(a20) + b0; y2[i + 1] = hsum256_ps(a21) + b1; y2[i + 2] = hsum256_ps(a22) + b2; y2[i + 3] = hsum256_ps(a23) + b3;
+            }
+            for (; i < bm; ++i) {
+                const float *wi = W_tile + (size_t)i * N;
+                __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps();
+                for (int j = 0; j < N; j += 8) {
+                    __m256 wv = _mm256_loadu_ps(wi + j);
+                    c0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + j), wv, c0);
+                    c1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + j), wv, c1);
+                    c2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + j), wv, c2);
+                }
+                float bi = c->bias ? c->bias[m0 + i] : 0.0f;
+                y0[i] = hsum256_ps(c0) + bi; y1[i] = hsum256_ps(c1) + bi; y2[i] = hsum256_ps(c2) + bi;
+            }
+        }
+        for (; t < T; ++t) {
+            const float *xt = c->X + (size_t)t * N;
+            float *yt = c->Y + (size_t)t * M + m0;
+            for (int i = 0; i < bm; ++i) {
+                const float *wi = W_tile + (size_t)i * N;
+                __m256 c0 = _mm256_setzero_ps();
+                for (int j = 0; j < N; j += 8) c0 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + j), _mm256_loadu_ps(wi + j), c0);
+                yt[i] = c->bias ? (hsum256_ps(c0) + c->bias[m0 + i]) : hsum256_ps(c0);
+            }
+        }
+    }
+    aligned_free64(W_tile);
+}
+
+static void linear_forward(const float *X, int T, const TensorView *W, const float *bias, float *Y) {
+    int M = (int)W->d0, N = (int)W->d1;
+    int r = (W->kind == KIND_PACKED_HN_SPLIT) ? (int)W->r : 0;
+
+    if (T == 1) {
+        float steep_tmp[64];
+        if (r > 0) {
+            for (int k = 0; k < r; ++k) {
+                const int8_t *bq = W->B_Q + (size_t)k * N;
+                __m256 acc = _mm256_setzero_ps();
+                for (int j = 0; j < N; j += 8) {
+                    __m128i wi = _mm_loadl_epi64((const __m128i *)(bq + j));
+                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wi)), _mm256_loadu_ps(X + j), acc);
+                }
+                steep_tmp[k] = hsum256_ps(acc) * fp16_to_f32(W->B_scale_fp16[k]) * fp16_to_f32(W->A_scale_fp16[k]);
+            }
+        }
+        GemvCtx ctx = {X, W, bias, Y, steep_tmp, M, N, r};
+        ParallelFn fn = (W->kind == KIND_FP16_RAW) ? gemv_fp16_worker : gemv_packed_worker;
+        if ((size_t)M * N < 80000) {
+            fn(0, 0, M, &ctx);
+        } else {
+            int chunk = (M > 4096) ? 1024 : 48;
+            tp_parallel_for(M, chunk, fn, &ctx);
+        }
+        return;
+    }
+
+    float *B_f32 = NULL;
+    if (r > 0) {
+        B_f32 = (float *)aligned_alloc64((size_t)r * N * sizeof(float));
+        for (int k = 0; k < r; ++k) {
+            float sc = fp16_to_f32(W->B_scale_fp16[k]) * fp16_to_f32(W->A_scale_fp16[k]);
+            const int8_t *bq = W->B_Q + (size_t)k * N;
+            float *bd = B_f32 + (size_t)k * N;
+            for (int j = 0; j < N; ++j) bd[j] = (float)bq[j] * sc;
+        }
+    }
+
+    int n_tiles = (M + 15) / 16;
+    GemmCtx gctx = {X, W, bias, B_f32, Y, T, M, N, r};
+    tp_parallel_for(n_tiles, 2, gemm_tile_worker, &gctx);
+    if (B_f32) aligned_free64(B_f32);
+}
+
+/* =========================================================================
+ * 4. Standard Whisper Ops: LayerNorm, GELU, Conv1D, Positional & Token Embed
+ * ========================================================================= */
+typedef struct { const float *X, *w, *b; float *Y; int D; } LnCtx;
+static void ln_worker(int tid, int t0, int t1, void *arg) {
+    (void)tid;
+    LnCtx *c = (LnCtx *)arg;
+    int D = c->D;
+    for (int t = t0; t < t1; ++t) {
+        const float *xt = c->X + (size_t)t * D;
+        float *yt = c->Y + (size_t)t * D;
+        float sum = 0.0f;
+        for (int j = 0; j < D; ++j) sum += xt[j];
+        float mean = sum / (float)D;
+        float vsum = 0.0f;
+        for (int j = 0; j < D; ++j) { float d = xt[j] - mean; vsum += d * d; }
+        float inv = 1.0f / sqrtf(vsum / (float)D + 1e-5f);
+        for (int j = 0; j < D; ++j) yt[j] = (xt[j] - mean) * inv * c->w[j] + c->b[j];
+    }
+}
+static void layernorm_forward(const float *X, int T, int D, const float *w, const float *b, float *Y) {
+    LnCtx ctx = {X, w, b, Y, D};
+    if (T > 32) tp_parallel_for(T, 64, ln_worker, &ctx);
+    else ln_worker(0, 0, T, &ctx);
+}
+
+static inline float gelu_scalar(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+}
+static void gelu_worker(int tid, int i0, int i1, void *arg) {
+    (void)tid;
+    float *X = (float *)arg;
+    int i = i0;
+    for (; i + 7 < i1; i += 8) _mm256_storeu_ps(X + i, gelu256_ps(_mm256_loadu_ps(X + i)));
+    for (; i < i1; ++i) X[i] = gelu_scalar(X[i]);
+}
+static void gelu_inplace(float *X, int n) {
+    if (n > 8192) tp_parallel_for(n, 16384, gelu_worker, X);
+    else gelu_worker(0, 0, n, X);
+}
+
+static void unpack_conv_weight(const TensorView *W, float *dst) {
+    size_t total = (size_t)W->d0 * W->d1 * W->d2;
+    if (W->kind == KIND_FP16_RAW) {
+        const uint16_t *src = (const uint16_t *)W->raw;
+        for (size_t i = 0; i < total; ++i) dst[i] = fp16_to_f32(src[i]);
+        return;
+    }
+    size_t nb = (total + W->pad) / 64;
+    int bpb = BYTES_PER_BUBBLE[W->scheme];
+    int8_t w64[72];
+    for (size_t b = 0; b < nb; ++b) {
+        unpack_bubble64_i8(W->scheme, W->packed + b * bpb, w64);
+        float sc = fp16_to_f32(W->step_fp16[b]);
+        for (int k = 0; k < 64; ++k) {
+            size_t idx = b * 64 + k;
+            if (idx < total) dst[idx] = (float)w64[k] * sc;
+        }
+    }
+}
+
+typedef struct {
+    const float *X, *w_mat, *bias;
+    float *cols, *Y;
+    int c_in, c_out, L, L_out, stride, K;
+} ConvCtx;
+
+static void conv_im2col_worker(int tid, int t0, int t1, void *arg) {
+    (void)tid;
+    ConvCtx *c = (ConvCtx *)arg;
+    for (int t = t0; t < t1; ++t) {
+        float *ct = c->cols + (size_t)t * c->K;
+        int p0 = t * c->stride - 1;
+        for (int kk = 0; kk < 3; ++kk) {
+            int pos = p0 + kk;
+            float *dst = ct + kk * c->c_in;
+            if (pos < 0 || pos >= c->L) memset(dst, 0, c->c_in * sizeof(float));
+            else for (int ic = 0; ic < c->c_in; ++ic) dst[ic] = c->X[(size_t)ic * c->L + pos];
+        }
+    }
+}
+
+static void conv_gemm_worker(int tid, int oc0, int oc1, void *arg) {
+    (void)tid;
+    ConvCtx *c = (ConvCtx *)arg;
+    int K = c->K, L_out = c->L_out;
+    for (int oc = oc0; oc < oc1; ++oc) {
+        const float *wo = c->w_mat + (size_t)oc * K;
+        float bo = c->bias[oc];
+        float *yo = c->Y + (size_t)oc * L_out;
+        for (int t = 0; t < L_out; ++t) {
+            const float *ct = c->cols + (size_t)t * K;
+            __m256 acc = _mm256_setzero_ps();
+            int j = 0;
+            for (; j + 7 < K; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo + j), _mm256_loadu_ps(ct + j), acc);
+            float s = hsum256_ps(acc) + bo;
+            for (; j < K; ++j) s += wo[j] * ct[j];
+            yo[t] = s;
+        }
+        int t = 0;
+        for (; t + 7 < L_out; t += 8) _mm256_storeu_ps(yo + t, gelu256_ps(_mm256_loadu_ps(yo + t)));
+        for (; t < L_out; ++t) yo[t] = gelu_scalar(yo[t]);
+    }
+}
+
+static void conv1d_k3(const float *X, int c_in, int L, const TensorView *W_tv, const float *bias, int stride, float *Y) {
+    int c_out = (int)W_tv->d0;
+    int L_out = (L + 2 - 3) / stride + 1;
+    int K = c_in * 3;
+    float *w_raw = (float *)aligned_alloc64((size_t)c_out * c_in * 3 * sizeof(float));
+    unpack_conv_weight(W_tv, w_raw);
+    float *w_mat = (float *)aligned_alloc64((size_t)c_out * K * sizeof(float));
+    for (int oc = 0; oc < c_out; ++oc) {
+        for (int ic = 0; ic < c_in; ++ic) {
+            const float *src = w_raw + ((size_t)oc * c_in + ic) * 3;
+            w_mat[(size_t)oc * K + 0 * c_in + ic] = src[0];
+            w_mat[(size_t)oc * K + 1 * c_in + ic] = src[1];
+            w_mat[(size_t)oc * K + 2 * c_in + ic] = src[2];
+        }
+    }
+    aligned_free64(w_raw);
+    float *cols = (float *)aligned_alloc64((size_t)L_out * K * sizeof(float));
+    ConvCtx ctx = {X, w_mat, bias, cols, Y, c_in, c_out, L, L_out, stride, K};
+    tp_parallel_for(L_out, 128, conv_im2col_worker, &ctx);
+    tp_parallel_for(c_out, 16, conv_gemm_worker, &ctx);
+    aligned_free64(cols);
+    aligned_free64(w_mat);
+}
+
+static void add_pos_embed(float *X, int T, int D, const TensorView *pos, int pos_offset) {
+    if (pos->kind == KIND_SINUSOID) {
+        int half = D / 2;
+        double log_ts = log((double)pos->sin_base) / (double)(half - 1);
+        for (int t = 0; t < T; ++t) {
+            double tp = (double)(pos_offset + t);
+            float *xt = X + (size_t)t * D;
+            for (int j = 0; j < half; ++j) {
+                double ang = tp * exp(-log_ts * (double)j);
+                xt[j] += (float)sin(ang);
+                xt[j + half] += (float)cos(ang);
+            }
+        }
+    } else if (pos->kind == KIND_HN_HEAD_ONLY) {
+        int r = (int)pos->r, L = (int)pos->d0;
+        for (int t = 0; t < T; ++t) {
+            int p = pos_offset + t;
+            float *xt = X + (size_t)t * D;
+            for (int k = 0; k < r; ++k) {
+                float ak = (float)pos->A_Q[(size_t)k * L + p] * fp16_to_f32(pos->A_scale_fp16[k]) * fp16_to_f32(pos->B_scale_fp16[k]);
+                const int8_t *bq = pos->B_Q + (size_t)k * D;
+                for (int j = 0; j < D; ++j) xt[j] += ak * (float)bq[j];
+            }
+        }
+    } else {
+        float row[512];
+        for (int t = 0; t < T; ++t) {
+            unpack_row_f32(pos, pos_offset + t, row, D);
+            float *xt = X + (size_t)t * D;
+            for (int j = 0; j < D; ++j) xt[j] += row[j];
+        }
+    }
+}
+
+static void token_embed_lookup(int tid, const TensorView *emb, float *dst) {
+    int V = (int)emb->d0, D = (int)emb->d1;
+    unpack_row_f32(emb, tid, dst, D);
+    if (emb->kind == KIND_PACKED_HN_SPLIT) {
+        int r = (int)emb->r;
+        for (int k = 0; k < r; ++k) {
+            float ak = (float)emb->A_Q[(size_t)k * V + tid] * fp16_to_f32(emb->A_scale_fp16[k]) * fp16_to_f32(emb->B_scale_fp16[k]);
+            const int8_t *bq = emb->B_Q + (size_t)k * D;
+            for (int j = 0; j < D; ++j) dst[j] += ak * (float)bq[j];
+        }
+    }
+}
+
+/* =========================================================================
+ * 5. Multi-Head Attention (AVX2 Unrolled dh=64 + AVX2 Softmax)
+ * ========================================================================= */
+typedef struct {
+    const float *Q, *K, *V;
+    float *Out;
+    int H, Tq, Tk, causal_offset;
+} MhaCtx;
+
+static void mha_worker(int tid, int idx0, int idx1, void *arg) {
+    (void)tid;
+    MhaCtx *c = (MhaCtx *)arg;
+    const float inv_sqrt_d = 0.125f;
+    float *scores = (float *)aligned_alloc64((size_t)(c->Tk > 16 ? c->Tk : 16) * sizeof(float));
+    for (int idx = idx0; idx < idx1; ++idx) {
+        int h = idx / c->Tq;
+        int t = idx % c->Tq;
+        const float *qh = c->Q + ((size_t)h * c->Tq + t) * 64;
+        const float *kh = c->K + (size_t)h * c->Tk * 64;
+        const float *vh = c->V + (size_t)h * c->Tk * 64;
+        int limit = (c->causal_offset >= 0) ? (c->causal_offset + t + 1) : c->Tk;
+        if (limit > c->Tk) limit = c->Tk;
+
+        __m256 vs = _mm256_set1_ps(inv_sqrt_d);
+        __m256 q0 = _mm256_mul_ps(_mm256_loadu_ps(qh +  0), vs);
+        __m256 q1 = _mm256_mul_ps(_mm256_loadu_ps(qh +  8), vs);
+        __m256 q2 = _mm256_mul_ps(_mm256_loadu_ps(qh + 16), vs);
+        __m256 q3 = _mm256_mul_ps(_mm256_loadu_ps(qh + 24), vs);
+        __m256 q4 = _mm256_mul_ps(_mm256_loadu_ps(qh + 32), vs);
+        __m256 q5 = _mm256_mul_ps(_mm256_loadu_ps(qh + 40), vs);
+        __m256 q6 = _mm256_mul_ps(_mm256_loadu_ps(qh + 48), vs);
+        __m256 q7 = _mm256_mul_ps(_mm256_loadu_ps(qh + 56), vs);
+
+        float mx = -1e30f;
+        for (int s = 0; s < limit; ++s) {
+            const float *ks = kh + (size_t)s * 64;
+            __m256 d0 = _mm256_mul_ps(q0, _mm256_loadu_ps(ks +  0));
+            __m256 d1 = _mm256_mul_ps(q1, _mm256_loadu_ps(ks +  8));
+            __m256 d2 = _mm256_mul_ps(q2, _mm256_loadu_ps(ks + 16));
+            __m256 d3 = _mm256_mul_ps(q3, _mm256_loadu_ps(ks + 24));
+            d0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(ks + 32), d0);
+            d1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(ks + 40), d1);
+            d2 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(ks + 48), d2);
+            d3 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(ks + 56), d3);
+            float v = hsum256_ps(_mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3)));
+            scores[s] = v;
+            if (v > mx) mx = v;
+        }
+        __m256 vmx = _mm256_set1_ps(mx);
+        __m256 vsum = _mm256_setzero_ps();
+        int s = 0;
+        for (; s + 7 < limit; s += 8) {
+            __m256 ev = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(scores + s), vmx));
+            _mm256_storeu_ps(scores + s, ev);
+            vsum = _mm256_add_ps(vsum, ev);
+        }
+        float sum = hsum256_ps(vsum);
+        for (; s < limit; ++s) {
+            float e = expf(scores[s] - mx);
+            scores[s] = e;
+            sum += e;
+        }
+        float inv_s = 1.0f / sum;
+        __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
+        __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
+        __m256 o4 = _mm256_setzero_ps(), o5 = _mm256_setzero_ps();
+        __m256 o6 = _mm256_setzero_ps(), o7 = _mm256_setzero_ps();
+        for (int s2 = 0; s2 < limit; ++s2) {
+            __m256 w = _mm256_set1_ps(scores[s2] * inv_s);
+            const float *vs_row = vh + (size_t)s2 * 64;
+            o0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row +  0), o0);
+            o1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row +  8), o1);
+            o2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 16), o2);
+            o3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 24), o3);
+            o4 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 32), o4);
+            o5 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 40), o5);
+            o6 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 48), o6);
+            o7 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 56), o7);
+        }
+        float *dst = c->Out + (size_t)t * (c->H * 64) + h * 64;
+        _mm256_storeu_ps(dst +  0, o0); _mm256_storeu_ps(dst +  8, o1);
+        _mm256_storeu_ps(dst + 16, o2); _mm256_storeu_ps(dst + 24, o3);
+        _mm256_storeu_ps(dst + 32, o4); _mm256_storeu_ps(dst + 40, o5);
+        _mm256_storeu_ps(dst + 48, o6); _mm256_storeu_ps(dst + 56, o7);
+    }
+    aligned_free64(scores);
+}
+
+static void mha_core_64(const float *Q, const float *K, const float *V, int H, int Tq, int Tk, int causal_offset, float *Out) {
+    MhaCtx ctx = {Q, K, V, Out, H, Tq, Tk, causal_offset};
+    int total = H * Tq;
+    if (total * Tk > 4096) tp_parallel_for(total, (Tq > 64) ? 64 : 1, mha_worker, &ctx);
+    else mha_worker(0, 0, total, &ctx);
+}
+
+static void split_heads(const float *src, int T, int H, float *dst) {
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < H; ++h) {
+            memcpy(dst + ((size_t)h * T + t) * 64, src + (size_t)t * (H * 64) + h * 64, 64 * sizeof(float));
+        }
+    }
+}
+
+/* =========================================================================
+ * 6. Encoder & KV-Cached Decoder
+ * ========================================================================= */
+static double g_ms_conv = 0, g_ms_enc_gemm = 0, g_ms_enc_mha = 0, g_ms_dec_kv = 0, g_ms_dec_blk = 0, g_ms_dec_emb = 0;
+
+static void whisper_encode(const WhisperModel *m, const float *mel, float *audio_feat) {
+    const int L1 = 3000, L2 = 1500, D = 384, H = 6;
+    double tc0 = now_ms();
+    float *c1 = (float *)aligned_alloc64((size_t)D * L1 * sizeof(float));
+    float *c2 = (float *)aligned_alloc64((size_t)D * L2 * sizeof(float));
+    conv1d_k3(mel, 80, L1, &m->conv1_w, m->conv1_b.f32_1d, 1, c1);
+    conv1d_k3(c1, D, L1, &m->conv2_w, m->conv2_b.f32_1d, 2, c2);
+    aligned_free64(c1);
+    g_ms_conv += now_ms() - tc0;
+
+    float *x = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    for (int t = 0; t < L2; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t * D + d] = c2[(size_t)d * L2 + t];
+    aligned_free64(c2);
+
+    add_pos_embed(x, L2, D, &m->enc_pos, 0);
+
+    float *ln = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    float *tmp = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    float *Q = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    float *K = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    float *V = (float *)aligned_alloc64((size_t)L2 * D * sizeof(float));
+    float *mlp_h = (float *)aligned_alloc64((size_t)L2 * 1536 * sizeof(float));
+
+    for (int i = 0; i < 4; ++i) {
+        const BlockWeights *bw = &m->enc_blocks[i];
+        double t0 = now_ms();
+        layernorm_forward(x, L2, D, bw->attn_ln_w.f32_1d, bw->attn_ln_b.f32_1d, ln);
+        linear_forward(ln, L2, &bw->q_w, bw->q_b.f32_1d, tmp); split_heads(tmp, L2, H, Q);
+        linear_forward(ln, L2, &bw->k_w, NULL,           tmp); split_heads(tmp, L2, H, K);
+        linear_forward(ln, L2, &bw->v_w, bw->v_b.f32_1d, tmp); split_heads(tmp, L2, H, V);
+        double t1 = now_ms();
+        mha_core_64(Q, K, V, H, L2, L2, -1, tmp);
+        double t2 = now_ms();
+        linear_forward(tmp, L2, &bw->out_w, bw->out_b.f32_1d, ln);
+        for (int n = 0; n < L2 * D; ++n) x[n] += ln[n];
+
+        layernorm_forward(x, L2, D, bw->mlp_ln_w.f32_1d, bw->mlp_ln_b.f32_1d, ln);
+        linear_forward(ln, L2, &bw->mlp0_w, bw->mlp0_b.f32_1d, mlp_h);
+        gelu_inplace(mlp_h, L2 * 1536);
+        linear_forward(mlp_h, L2, &bw->mlp2_w, bw->mlp2_b.f32_1d, ln);
+        for (int n = 0; n < L2 * D; ++n) x[n] += ln[n];
+        double t3 = now_ms();
+        g_ms_enc_gemm += (t1 - t0) + (t3 - t2);
+        g_ms_enc_mha += (t2 - t1);
+    }
+
+    layernorm_forward(x, L2, D, m->enc_ln_w.f32_1d, m->enc_ln_b.f32_1d, audio_feat);
+    aligned_free64(mlp_h); aligned_free64(V); aligned_free64(K); aligned_free64(Q);
+    aligned_free64(tmp); aligned_free64(ln); aligned_free64(x);
+}
+
+#define MAX_DEC_CTX 224
+typedef struct {
+    float *cross_K[4], *cross_V[4];
+    float *self_K[4], *self_V[4];
+    float *K_cur, *V_cur;
+    int self_len;
+} DecoderCache;
+
+static void decoder_cache_init(DecoderCache *c, const WhisperModel *m, const float *audio_feat) {
+    const int S = 1500, D = 384, H = 6;
+    float *tmp = (float *)aligned_alloc64((size_t)S * D * sizeof(float));
+    c->self_len = 0;
+    c->K_cur = (float *)aligned_alloc64((size_t)MAX_DEC_CTX * D * sizeof(float));
+    c->V_cur = (float *)aligned_alloc64((size_t)MAX_DEC_CTX * D * sizeof(float));
+    for (int i = 0; i < 4; ++i) {
+        c->cross_K[i] = (float *)aligned_alloc64((size_t)S * D * sizeof(float));
+        c->cross_V[i] = (float *)aligned_alloc64((size_t)S * D * sizeof(float));
+        c->self_K[i]  = (float *)aligned_alloc64((size_t)MAX_DEC_CTX * D * sizeof(float));
+        c->self_V[i]  = (float *)aligned_alloc64((size_t)MAX_DEC_CTX * D * sizeof(float));
+        linear_forward(audio_feat, S, &m->dec_blocks[i].ck_w, NULL, tmp);
+        split_heads(tmp, S, H, c->cross_K[i]);
+        linear_forward(audio_feat, S, &m->dec_blocks[i].cv_w, m->dec_blocks[i].cv_b.f32_1d, tmp);
+        split_heads(tmp, S, H, c->cross_V[i]);
+    }
+    aligned_free64(tmp);
+}
+
+static void decoder_cache_free(DecoderCache *c) {
+    aligned_free64(c->K_cur);
+    aligned_free64(c->V_cur);
+    for (int i = 0; i < 4; ++i) {
+        aligned_free64(c->cross_K[i]); aligned_free64(c->cross_V[i]);
+        aligned_free64(c->self_K[i]);  aligned_free64(c->self_V[i]);
+    }
+}
+
+static void whisper_decode_step(const WhisperModel *m, DecoderCache *c, const int *new_toks, int T_new, float *logits_out) {
+    const int D = 384, H = 6, S_audio = 1500;
+    int pos0 = c->self_len, new_len = pos0 + T_new;
+    float x[16 * 384], ln[16 * 384], tmp[16 * 384], Q[16 * 384];
+    float mlp_h[16 * 1536];
+
+    double t_b0 = now_ms();
+    for (int t = 0; t < T_new; ++t) token_embed_lookup(new_toks[t], &m->tok_emb, x + t * D);
+    add_pos_embed(x, T_new, D, &m->dec_pos, pos0);
+
+    for (int i = 0; i < 4; ++i) {
+        const BlockWeights *bw = &m->dec_blocks[i];
+        layernorm_forward(x, T_new, D, bw->attn_ln_w.f32_1d, bw->attn_ln_b.f32_1d, ln);
+        linear_forward(ln, T_new, &bw->q_w, bw->q_b.f32_1d, tmp); split_heads(tmp, T_new, H, Q);
+
+        linear_forward(ln, T_new, &bw->k_w, NULL, tmp);
+        for (int t = 0; t < T_new; ++t)
+            for (int h = 0; h < H; ++h)
+                memcpy(c->self_K[i] + ((size_t)h * MAX_DEC_CTX + pos0 + t) * 64, tmp + t * D + h * 64, 64 * sizeof(float));
+        linear_forward(ln, T_new, &bw->v_w, bw->v_b.f32_1d, tmp);
+        for (int t = 0; t < T_new; ++t)
+            for (int h = 0; h < H; ++h)
+                memcpy(c->self_V[i] + ((size_t)h * MAX_DEC_CTX + pos0 + t) * 64, tmp + t * D + h * 64, 64 * sizeof(float));
+
+        for (int h = 0; h < H; ++h) {
+            memcpy(c->K_cur + (size_t)h * new_len * 64, c->self_K[i] + (size_t)h * MAX_DEC_CTX * 64, (size_t)new_len * 64 * sizeof(float));
+            memcpy(c->V_cur + (size_t)h * new_len * 64, c->self_V[i] + (size_t)h * MAX_DEC_CTX * 64, (size_t)new_len * 64 * sizeof(float));
+        }
+        mha_core_64(Q, c->K_cur, c->V_cur, H, T_new, new_len, pos0, tmp);
+        linear_forward(tmp, T_new, &bw->out_w, bw->out_b.f32_1d, ln);
+        for (int n = 0; n < T_new * D; ++n) x[n] += ln[n];
+
+        layernorm_forward(x, T_new, D, bw->cross_ln_w.f32_1d, bw->cross_ln_b.f32_1d, ln);
+        linear_forward(ln, T_new, &bw->cq_w, bw->cq_b.f32_1d, tmp); split_heads(tmp, T_new, H, Q);
+        mha_core_64(Q, c->cross_K[i], c->cross_V[i], H, T_new, S_audio, -1, tmp);
+        linear_forward(tmp, T_new, &bw->cout_w, bw->cout_b.f32_1d, ln);
+        for (int n = 0; n < T_new * D; ++n) x[n] += ln[n];
+
+        layernorm_forward(x, T_new, D, bw->mlp_ln_w.f32_1d, bw->mlp_ln_b.f32_1d, ln);
+        linear_forward(ln, T_new, &bw->mlp0_w, bw->mlp0_b.f32_1d, mlp_h);
+        gelu_inplace(mlp_h, T_new * 1536);
+        linear_forward(mlp_h, T_new, &bw->mlp2_w, bw->mlp2_b.f32_1d, ln);
+        for (int n = 0; n < T_new * D; ++n) x[n] += ln[n];
+    }
+    c->self_len = new_len;
+
+    float x_last[384];
+    layernorm_forward(x + (T_new - 1) * D, 1, D, m->dec_ln_w.f32_1d, m->dec_ln_b.f32_1d, x_last);
+    double t_e0 = now_ms();
+    g_ms_dec_blk += t_e0 - t_b0;
+    linear_forward(x_last, 1, &m->tok_emb, NULL, logits_out);
+    g_ms_dec_emb += now_ms() - t_e0;
+}
+
+/* =========================================================================
+ * 7. Exact WAV Loader + STFT Log-Mel Spectrogram
+ * ========================================================================= */
+static float DFT_COS[201][400];
+static float DFT_SIN[201][400];
+static int g_dft_ready = 0;
+
+static void init_dft_tables(void) {
+    if (g_dft_ready) return;
+    for (int k = 0; k <= 200; ++k) {
+        for (int n = 0; n < 400; ++n) {
+            double hann = 0.5 * (1.0 - cos(2.0 * M_PI * n / 400.0));
+            double ang = 2.0 * M_PI * k * n / 400.0;
+            DFT_COS[k][n] = (float)(cos(ang) * hann);
+            DFT_SIN[k][n] = (float)(-sin(ang) * hann);
+        }
+    }
+    g_dft_ready = 1;
+}
+
+static int load_wav_16k(const char *path, float *out480k) {
+    memset(out480k, 0, 480000 * sizeof(float));
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Cannot open WAV %s\n", path); return -1; }
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) != 0) { fclose(f); return -1; }
+    while (1) {
+        uint8_t ch[8];
+        if (fread(ch, 1, 8, f) != 8) { fclose(f); return -1; }
+        uint32_t csz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) | ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+        if (memcmp(ch, "data", 4) == 0) {
+            size_t n_samp = csz / 2;
+            if (n_samp > 480000) n_samp = 480000;
+            int16_t *pcm = (int16_t *)malloc(n_samp * sizeof(int16_t));
+            size_t rd = fread(pcm, 2, n_samp, f);
+            for (size_t i = 0; i < rd; ++i) out480k[i] = (float)pcm[i] / 32768.0f;
+            free(pcm);
+            fclose(f);
+            return 0;
+        }
+        fseek(f, (long)((csz + 1) & ~1u), SEEK_CUR);
+    }
+}
+
+typedef struct { const float *pad, *filters; float *mag, *mel; } MelCtx;
+
+static void stft_worker(int tid, int f0, int f1, void *arg) {
+    (void)tid;
+    MelCtx *c = (MelCtx *)arg;
+    for (int f = f0; f < f1; ++f) {
+        const float *fr = c->pad + f * 160;
+        float *mf = c->mag + (size_t)f * 201;
+        float e = 0.0f;
+        for (int n = 0; n < 400; n += 8) {
+            __m256 v = _mm256_loadu_ps(fr + n);
+            e += hsum256_ps(_mm256_mul_ps(v, v));
+        }
+        if (e == 0.0f) { memset(mf, 0, 201 * sizeof(float)); continue; }
+        for (int k = 0; k <= 200; ++k) {
+            const float *cc = DFT_COS[k], *ss = DFT_SIN[k];
+            __m256 re = _mm256_setzero_ps(), im = _mm256_setzero_ps();
+            for (int n = 0; n < 400; n += 8) {
+                __m256 xv = _mm256_loadu_ps(fr + n);
+                re = _mm256_fmadd_ps(xv, _mm256_loadu_ps(cc + n), re);
+                im = _mm256_fmadd_ps(xv, _mm256_loadu_ps(ss + n), im);
+            }
+            float r = hsum256_ps(re), imv = hsum256_ps(im);
+            mf[k] = r * r + imv * imv;
+        }
+    }
+}
+
+static void mel_proj_worker(int tid, int m0, int m1, void *arg) {
+    (void)tid;
+    MelCtx *c = (MelCtx *)arg;
+    for (int mb = m0; mb < m1; ++mb) {
+        const float *flt = c->filters + mb * 201;
+        float *out = c->mel + mb * 3000;
+        for (int f = 0; f < 3000; ++f) {
+            const float *mf = c->mag + (size_t)f * 201;
+            __m256 acc = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 7 < 201; k += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(flt + k), _mm256_loadu_ps(mf + k), acc);
+            float s = hsum256_ps(acc);
+            for (; k < 201; ++k) s += flt[k] * mf[k];
+            if (s < 1e-10f) s = 1e-10f;
+            out[f] = log10f(s);
+        }
+    }
+}
+
+static void compute_log_mel(const WhisperModel *m, const float *audio480k, float *mel_80x3000) {
+    init_dft_tables();
+    float *pad = (float *)aligned_alloc64(480400 * sizeof(float));
+    for (int i = 0; i < 200; ++i) pad[i] = audio480k[200 - i];
+    memcpy(pad + 200, audio480k, 480000 * sizeof(float));
+    for (int i = 0; i < 200; ++i) pad[480200 + i] = audio480k[479998 - i];
+
+    float *mag = (float *)aligned_alloc64(3000 * 201 * sizeof(float));
+    MelCtx ctx = {pad, m->mel_filters, mag, mel_80x3000};
+    tp_parallel_for(3000, 64, stft_worker, &ctx);
+    aligned_free64(pad);
+    tp_parallel_for(80, 4, mel_proj_worker, &ctx);
+    aligned_free64(mag);
+
+    float global_max = -1e30f;
+    for (int i = 0; i < 80 * 3000; ++i) if (mel_80x3000[i] > global_max) global_max = mel_80x3000[i];
+    float floor_v = global_max - 8.0f;
+    for (int i = 0; i < 80 * 3000; ++i) {
+        float v = mel_80x3000[i];
+        if (v < floor_v) v = floor_v;
+        mel_80x3000[i] = (v + 4.0f) * 0.25f;
+    }
+}
+
+/* =========================================================================
+ * 8. Full Transcription & CLI / Serve / Batch Benchmark
+ * ========================================================================= */
+static int parse_lang_token(const char *s) {
+    if (!s || !*s) return 50259;
+    if (strcmp(s, "en") == 0) return 50259;
+    if (strcmp(s, "zh") == 0) return 50260;
+    if (strcmp(s, "de") == 0) return 50261;
+    if (strcmp(s, "es") == 0) return 50262;
+    if (strcmp(s, "ru") == 0) return 50263;
+    if (strcmp(s, "ko") == 0) return 50264;
+    if (strcmp(s, "fr") == 0) return 50265;
+    if (strcmp(s, "ja") == 0) return 50266;
+    if (strcmp(s, "pt") == 0) return 50267;
+    if (strcmp(s, "tr") == 0) return 50268;
+    if (strcmp(s, "pl") == 0) return 50269;
+    if (strcmp(s, "it") == 0) return 50274;
+    if (strcmp(s, "uk") == 0) return 50280;
+    int v = atoi(s);
+    return (v >= 50259 && v <= 50357) ? v : 50259;
+}
+
+static void transcribe_wav(const WhisperModel *m, const char *wav_path, int lang_tok, int max_new,
+                           char *out_text, size_t out_cap,
+                           double *ms_mel, double *ms_enc, double *ms_dec, int *n_toks_out) {
+    float *audio = (float *)aligned_alloc64(480000 * sizeof(float));
+    float *mel = (float *)aligned_alloc64(80 * 3000 * sizeof(float));
+    float *feat = (float *)aligned_alloc64(1500 * 384 * sizeof(float));
+    float *logits = (float *)aligned_alloc64((size_t)m->hdr.n_vocab * sizeof(float));
+
+    if (max_new < 1) max_new = 1;
+    if (max_new > MAX_DEC_CTX - 8) max_new = MAX_DEC_CTX - 8;
+
+    double t0 = now_ms();
+    if (load_wav_16k(wav_path, audio) != 0) { snprintf(out_text, out_cap, "<ERR>"); goto cleanup; }
+    compute_log_mel(m, audio, mel);
+    double t1 = now_ms();
+
+    whisper_encode(m, mel, feat);
+    double t2 = now_ms();
+
+    double t_kv0 = now_ms();
+    DecoderCache cache;
+    decoder_cache_init(&cache, m, feat);
+    g_ms_dec_kv += now_ms() - t_kv0;
+    int prefix[4] = {50258, lang_tok, 50359, 50363};
+    int gen[MAX_DEC_CTX], n_gen = 0;
+
+    whisper_decode_step(m, &cache, prefix, 4, logits);
+    for (int step = 0; step < max_new; ++step) {
+        int best = 0;
+        float best_v = logits[0];
+        for (int v = 1; v < (int)m->hdr.n_vocab; ++v) {
+            if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+        }
+        if (best == 50257) break;
+        gen[n_gen++] = best;
+        if (step + 1 < max_new) whisper_decode_step(m, &cache, &best, 1, logits);
+    }
+    decoder_cache_free(&cache);
+    double t3 = now_ms();
+
+    size_t pos = 0;
+    for (int i = 0; i < n_gen; ++i) {
+        int tid = gen[i];
+        if (tid >= 0 && tid < (int)m->hdr.n_vocab) {
+            uint32_t o0 = m->vocab_off[tid], o1 = m->vocab_off[tid + 1];
+            uint32_t len = o1 - o0;
+            if (pos + len + 1 < out_cap) { memcpy(out_text + pos, m->vocab_bytes + o0, len); pos += len; }
+        }
+    }
+    out_text[pos] = '\0';
+    size_t s = 0;
+    while (out_text[s] == ' ' || out_text[s] == '\t' || out_text[s] == '\n' || out_text[s] == '\r') ++s;
+    if (s > 0) memmove(out_text, out_text + s, pos - s + 1);
+    size_t e = strlen(out_text);
+    while (e > 0 && (out_text[e - 1] == ' ' || out_text[e - 1] == '\t' || out_text[e - 1] == '\n' || out_text[e - 1] == '\r'))
+        out_text[--e] = '\0';
+
+    if (ms_mel) *ms_mel = t1 - t0;
+    if (ms_enc) *ms_enc = t2 - t1;
+    if (ms_dec) *ms_dec = t3 - t2;
+    if (n_toks_out) *n_toks_out = n_gen;
+
+cleanup:
+    aligned_free64(logits); aligned_free64(feat); aligned_free64(mel); aligned_free64(audio);
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    init_luts();
+    init_dft_tables();
+
+    if (argc < 3) {
+        printf("Usage:\n");
+        printf("  gln_whisper <model.glnc> <audio.wav> [--lang en|ru|de|es|fr|...] [--max-tokens N] [--threads N] [--warmup N] [--repeat N]\n");
+        printf("  gln_whisper <model.glnc> --batch-test <speech_dir> [--threads N]\n");
+        printf("  gln_whisper <model.glnc> --serve [--max-tokens N] [--threads N]\n");
+        return 1;
+    }
+
+    const char *model_path = argv[1];
+    int threads = 0, lang_tok = 50259, max_tokens = 128, warmup = 1, repeat = 1, batch_mode = 0, serve_mode = 0;
+    const char *speech_dir = NULL, *wav_path = NULL;
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--batch-test") == 0 && i + 1 < argc) { batch_mode = 1; speech_dir = argv[++i]; }
+        else if (strcmp(argv[i], "--serve") == 0) { serve_mode = 1; }
+        else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) { lang_tok = parse_lang_token(argv[++i]); }
+        else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) { max_tokens = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) { threads = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) { warmup = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) { repeat = atoi(argv[++i]); }
+        else if (!wav_path) { wav_path = argv[i]; }
+    }
+    tp_init(threads);
+
+    double t_load0 = now_ms();
+    WhisperModel m;
+    if (load_model(&m, model_path) != 0) { tp_destroy(); return 1; }
+    double ms_load = now_ms() - t_load0;
+
+    if (serve_mode) {
+        printf("READY %.2f %.1f %d\n", (double)m.file_bytes / 1e6, ms_load, g_tp.n_threads);
+        fflush(stdout);
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            if (len == 0) continue;
+            if (strcmp(line, "QUIT") == 0) break;
+            char *sp = strchr(line, ' ');
+            if (!sp) { printf("{\"error\":\"bad request\"}\n"); fflush(stdout); continue; }
+            *sp = '\0';
+            int ltok = parse_lang_token(line);
+            const char *wp = sp + 1;
+            char text[2048];
+            double mm = 0, me = 0, md = 0;
+            int nt = 0;
+            transcribe_wav(&m, wp, ltok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+            printf("{\"text\":\"");
+            for (const char *p = text; *p; ++p) {
+                unsigned char ch = (unsigned char)*p;
+                if (ch == '"') printf("\\\"");
+                else if (ch == '\\') printf("\\\\");
+                else if (ch == '\n') printf("\\n");
+                else if (ch == '\r') printf("\\r");
+                else if (ch == '\t') printf("\\t");
+                else if (ch >= 0x20) putchar(ch);
+            }
+            printf("\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"size_mb\":%.2f,\"load_ms\":%.1f}\n",
+                   nt, mm, me, md, mm + me + md, (double)m.file_bytes / 1e6, ms_load);
+            fflush(stdout);
+        }
+        aligned_free64(m.file_buf);
+        tp_destroy();
+        return 0;
+    }
+
+    printf("[gln_whisper C] Model=%s | Size=%.2f MB | Threads=%d | Load=%.1f ms\n",
+           model_path, (double)m.file_bytes / 1e6, g_tp.n_threads, ms_load);
+
+    if (!batch_mode) {
+        char text[2048];
+        double mm = 0, me = 0, md = 0;
+        int nt = 0;
+        for (int w = 0; w < warmup; ++w) transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+        g_ms_conv = g_ms_enc_gemm = g_ms_enc_mha = g_ms_dec_kv = g_ms_dec_blk = g_ms_dec_emb = 0;
+        double tot_arr[64], sum_m = 0, sum_e = 0, sum_d = 0;
+        int reps = repeat > 64 ? 64 : (repeat < 1 ? 1 : repeat);
+        for (int r = 0; r < reps; ++r) {
+            transcribe_wav(&m, wav_path, lang_tok, max_tokens, text, sizeof(text), &mm, &me, &md, &nt);
+            tot_arr[r] = mm + me + md;
+            sum_m += mm; sum_e += me; sum_d += md;
+        }
+        qsort(tot_arr, reps, sizeof(double), cmp_double);
+        printf("  Text : '%s' (%d tokens)\n", text, nt);
+        printf("  Time : p50=%.1f ms (mel=%.1f enc=%.1f [conv=%.1f gemm=%.1f mha=%.1f] dec=%.1f [kv=%.1f blk=%.1f emb=%.1f])\n",
+               tot_arr[reps / 2], sum_m / reps, sum_e / reps, g_ms_conv / reps, g_ms_enc_gemm / reps, g_ms_enc_mha / reps,
+               sum_d / reps, g_ms_dec_kv / reps, g_ms_dec_blk / reps, g_ms_dec_emb / reps);
+    } else {
+        char mpath[512];
+        snprintf(mpath, sizeof(mpath), "%s/manifest.jsonl", speech_dir);
+        FILE *f = fopen(mpath, "rb");
+        if (!f) { fprintf(stderr, "Cannot open %s\n", mpath); tp_destroy(); return 1; }
+        char line[2048];
+        double times[256], sum_m = 0, sum_e = 0, sum_d = 0;
+        int n = 0;
+        double t_all0 = now_ms();
+        while (fgets(line, sizeof(line), f)) {
+            if (!strstr(line, "\"split\": \"test\"") && !strstr(line, "\"split\":\"test\"")) continue;
+            const char *wp = strstr(line, "\"wav\"");
+            if (!wp) continue;
+            const char *q1 = strchr(wp + 5, '"'); if (!q1) continue;
+            const char *q2 = strchr(q1 + 1, '"'); if (!q2) continue;
+            char wname[64];
+            size_t wl = (size_t)(q2 - q1 - 1);
+            if (wl >= sizeof(wname)) continue;
+            memcpy(wname, q1 + 1, wl); wname[wl] = '\0';
+            int ltok = (strstr(line, "\"lang\": \"en\"") || strstr(line, "\"lang\":\"en\"")) ? 50259 : 50263;
+            char full_wav[512];
+            snprintf(full_wav, sizeof(full_wav), "%s/%s", speech_dir, wname);
+            char text[1024];
+            double mm = 0, me = 0, md = 0;
+            int nt = 0;
+            transcribe_wav(&m, full_wav, ltok, 24, text, sizeof(text), &mm, &me, &md, &nt);
+            times[n++] = mm + me + md;
+            sum_m += mm; sum_e += me; sum_d += md;
+            if (n <= 6) printf("  %s -> '%s' (%.1f ms: mel=%.1f enc=%.1f dec=%.1f)\n", wname, text, mm + me + md, mm, me, md);
+        }
+        fclose(f);
+        double t_all = now_ms() - t_all0;
+        qsort(times, n, sizeof(double), cmp_double);
+        printf("  BATCH %d clips done in %.2f s | p50=%.1f ms | avg=%.1f ms (mel=%.1f enc=%.1f dec=%.1f)\n",
+               n, t_all / 1000.0, times[n / 2], (sum_m + sum_e + sum_d) / n, sum_m / n, sum_e / n, sum_d / n);
+    }
+
+    aligned_free64(m.file_buf);
+    tp_destroy();
+    return 0;
+}

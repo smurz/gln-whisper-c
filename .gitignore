@@ -1,0 +1,21 @@
+# Binaries & build outputs
+*.exe
+*.obj
+*.o
+*.pdb
+gln_whisper
+
+# Model weights & compressed archives (distributed via GitHub Releases or built locally)
+*.pt
+*.glnc
+*.glnp
+*.gln.xz
+models/
+assets/
+archives/
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

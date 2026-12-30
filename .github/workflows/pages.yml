@@ -1,0 +1,49 @@
+name: Deploy Browser WebAssembly Demo to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "gln_whisper.c"
+      - "wasm/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Build static WebAssembly site + bundle .glnc models
+        run: |
+          mkdir -p site/models
+          cp wasm/index.html wasm/worker.js site/
+          bash wasm/build_wasm.sh site
+          curl -fL https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/GLN_Universal_HQ.glnc -o site/models/GLN_Universal_HQ.glnc
+          curl -fL https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/Calib_GLN_13MB.glnc -o site/models/Calib_GLN_13MB.glnc
+          touch site/.nojekyll
+          ls -lh site site/models
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

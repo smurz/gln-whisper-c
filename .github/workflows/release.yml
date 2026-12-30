@@ -92,8 +92,25 @@ jobs:
           name: binaries-windows
           path: dist/*.exe
 
+  build-wasm:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Build WASM-SIMD128 & WASM-Scalar browser bundle
+        run: |
+          mkdir -p wasm-bundle dist
+          cp wasm/index.html wasm/worker.js wasm-bundle/
+          bash wasm/build_wasm.sh wasm-bundle
+          (cd wasm-bundle && zip -9 -r ../dist/gln_whisper-wasm.zip .)
+          ls -lh dist/gln_whisper-wasm.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-wasm
+          path: dist/gln_whisper-wasm.zip
+
   publish-release:
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-macos, build-windows, build-wasm]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -134,6 +151,9 @@ jobs:
           | **Linux x64** (older CPU / universal) | `gln_whisper-linux-x86_64-portable` | `x86_64-Portable` |
           | **Linux ARM64** (Raspberry Pi 4/5, Jetson, Graviton) | `gln_whisper-linux-arm64` | `ARM64-NEON` |
           | **Linux RISC-V 64** | `gln_whisper-linux-riscv64` | `RISC-V-Portable` |
+          | **Browser (WebAssembly)** (Chrome/Firefox/Safari/Mobile) | `gln_whisper-wasm.zip` | `WASM-SIMD128` + `WASM-Scalar` |
+
+          **Try live in your browser (zero install):** https://smurz.github.io/gln-whisper-c/
 
           ### Self-Contained `.glnc` Models (Weights + Mel Filterbank + BPE Vocab)
 
@@ -159,8 +179,8 @@ jobs:
           EOF
 
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --repo "${GH_REPO}" --title "${TAG} — Multi-Architecture GLN Whisper-tiny (Windows / macOS / Linux / ARM64 / RISC-V)" --notes-file release_notes.md
+            gh release edit "${TAG}" --repo "${GH_REPO}" --title "${TAG} — Multi-Architecture + WebAssembly GLN Whisper-tiny" --notes-file release_notes.md
             gh release upload "${TAG}" all-dist/* --repo "${GH_REPO}" --clobber
           else
-            gh release create "${TAG}" all-dist/* --repo "${GH_REPO}" --title "${TAG} — Multi-Architecture GLN Whisper-tiny (Windows / macOS / Linux / ARM64 / RISC-V)" --notes-file release_notes.md
+            gh release create "${TAG}" all-dist/* --repo "${GH_REPO}" --title "${TAG} — Multi-Architecture + WebAssembly GLN Whisper-tiny" --notes-file release_notes.md
           fi

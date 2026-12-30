@@ -1,8 +1,11 @@
 # gln-whisper-c
 
-**Harder-Narasimhan steep-head + packed bubble-64 lattice compression for OpenAI Whisper-tiny, paired with a standalone zero-dependency cross-architecture pure-C runtime (AVX2, ARM64 NEON, and Portable C99 Scalar).**
+**Harder-Narasimhan steep-head + packed bubble-64 lattice compression for OpenAI Whisper-tiny, paired with a standalone zero-dependency cross-architecture pure-C runtime (AVX2, ARM64 NEON, WebAssembly SIMD128, and Portable C99 Scalar).**
 
-Compress OpenAI Whisper-tiny (37.76M parameters, 75.52 MB FP16 / 151 MB FP32) into self-contained `.glnc` binaries (**22.14 MB completely data-free**, or **14.28–15.95 MB calibrated**) and run full 30-second-window transcription on **any CPU** (Windows, macOS Apple Silicon & Intel, Linux x64, Raspberry Pi / ARM64, RISC-V 64) from a **~250 KB** standalone executable — no PyTorch, no ONNX, no external DLLs.
+> **Try it directly in your browser (100% local WebAssembly, zero server):**
+> **https://smurz.github.io/gln-whisper-c/**
+
+Compress OpenAI Whisper-tiny (37.76M parameters, 75.52 MB FP16 / 151 MB FP32) into self-contained `.glnc` binaries (**22.14 MB completely data-free**, or **14.28–15.95 MB calibrated**) and run full 30-second-window transcription on **any CPU or web browser** (Windows, macOS Apple Silicon & Intel, Linux x64, Raspberry Pi / ARM64, RISC-V 64, Chrome/Firefox/Safari/Mobile WASM) — no PyTorch, no ONNX, no external DLLs.
 
 ---
 
@@ -31,6 +34,7 @@ Download the binary for your hardware plus `GLN_Universal_HQ.glnc` (recommended 
 | **Linux x64** (older CPU / universal) | `gln_whisper-linux-x86_64-portable` | `x86_64-Portable` |
 | **Linux ARM64** (Raspberry Pi 4/5, Jetson, Graviton) | `gln_whisper-linux-arm64` | `ARM64-NEON` |
 | **Linux RISC-V 64** | `gln_whisper-linux-riscv64` | `RISC-V-Portable` |
+| **Web Browser** (Chrome / Firefox / Safari / Mobile) | `gln_whisper-wasm.zip` *(or [live demo](https://smurz.github.io/gln-whisper-c/))* | `WASM-SIMD128` + `WASM-Scalar` |
 
 ### 1. Command-line transcription
 
@@ -146,6 +150,14 @@ build.bat all      :: Builds both
 cmake -B build && cmake --build build --config Release
 # Or portable build:
 cmake -B build -DGLN_PORTABLE=ON && cmake --build build --config Release
+```
+
+**WebAssembly (Emscripten, runs 100% client-side in any browser):**
+```bash
+bash wasm/build_wasm.sh wasm
+# Put GLN_Universal_HQ.glnc into wasm/models/ and serve statically:
+python -m http.server 8000 --directory wasm
+# Open http://localhost:8000
 ```
 
 ### Reproduce `.glnc` Models from OpenAI `tiny.pt` (Pure NumPy, No PyTorch)

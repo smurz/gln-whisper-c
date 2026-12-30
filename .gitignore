@@ -3,6 +3,8 @@
 *.obj
 *.o
 *.pdb
+*.wasm
+wasm/gln_whisper_*.js
 gln_whisper
 gln_whisper-*
 !gln_whisper.c

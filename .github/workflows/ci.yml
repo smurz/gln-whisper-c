@@ -91,3 +91,45 @@ jobs:
         run: |
           cl /nologo /O2 /fp:fast /W3 /WX gln_whisper.c /Fe:gln_whisper-windows-arm64.exe
           dir gln_whisper-windows-arm64.exe
+
+  wasm:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Build WASM-SIMD128 and WASM-Scalar
+        run: bash wasm/build_wasm.sh wasm_dist
+      - name: End-to-end Node.js WebAssembly inference test
+        run: |
+          curl -fL https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/GLN_Universal_HQ.glnc -o test.glnc
+          node - <<'JS'
+          const fs = require("fs");
+          async function runOne(script, expectedBackend) {
+            const create = require("./wasm_dist/" + script);
+            const M = await create();
+            const backend = M.UTF8ToString(M._gln_wasm_backend());
+            console.log(script, "backend =", backend);
+            if (backend !== expectedBackend) throw new Error(`Expected ${expectedBackend}, got ${backend}`);
+            const modelBytes = fs.readFileSync("test.glnc");
+            const mp = M._malloc(modelBytes.length);
+            M.HEAPU8.set(modelBytes, mp);
+            const rc = M._gln_wasm_load_model(mp, modelBytes.length);
+            M._free(mp);
+            if (rc !== 0) throw new Error(`load_model failed: ${rc}`);
+            const pcm = new Float32Array(16000);
+            for (let i = 0; i < pcm.length; ++i) pcm[i] = 0.05 * Math.sin((2 * Math.PI * 440 * i) / 16000);
+            const pp = M._malloc(pcm.length * 4);
+            M.HEAPF32.set(pcm, pp >> 2);
+            const lp = M._malloc(4);
+            M.stringToUTF8("en", lp, 4);
+            const res = JSON.parse(M.UTF8ToString(M._gln_wasm_transcribe_pcm(pp, pcm.length, lp, 8)));
+            M._free(pp); M._free(lp);
+            M._gln_wasm_free_model();
+            console.log(script, "result =", res);
+            if (res.error || res.backend !== expectedBackend) throw new Error("Bad WASM result: " + JSON.stringify(res));
+          }
+          (async () => {
+            await runOne("gln_whisper_simd.js", "WASM-SIMD128");
+            await runOne("gln_whisper_scalar.js", "WASM-Scalar");
+          })().catch((e) => { console.error(e); process.exit(1); });
+          JS

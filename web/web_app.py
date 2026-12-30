@@ -9,6 +9,7 @@ import argparse
 import atexit
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -225,9 +226,47 @@ def make_handler(html_path: Path, speech_dir: Path | None, models_meta: list[dic
     return Handler
 
 
+def detect_default_exe(repo_root: Path) -> Path:
+    """Auto-discover local or prebuilt release binary for the current OS & CPU."""
+    sys_name = sys.platform
+    mach = platform.machine().lower()
+    is_arm = ("arm" in mach) or ("aarch64" in mach)
+
+    if sys_name == "win32":
+        candidates = (
+            ["gln_whisper.exe", "gln_whisper-windows-arm64.exe", "gln_whisper-portable.exe"]
+            if is_arm
+            else [
+                "gln_whisper.exe",
+                "gln_whisper-windows-x86_64-avx2.exe",
+                "gln_whisper-windows-x86_64-portable.exe",
+                "gln_whisper-portable.exe",
+            ]
+        )
+    elif sys_name == "darwin":
+        candidates = (
+            ["gln_whisper", "gln_whisper-macos-arm64", "gln_whisper-macos-universal"]
+            if is_arm
+            else ["gln_whisper", "gln_whisper-macos-x86_64-avx2", "gln_whisper-macos-universal"]
+        )
+    else:
+        if is_arm:
+            candidates = ["gln_whisper", "gln_whisper-linux-arm64"]
+        elif "riscv" in mach:
+            candidates = ["gln_whisper", "gln_whisper-linux-riscv64"]
+        else:
+            candidates = ["gln_whisper", "gln_whisper-linux-x86_64-avx2", "gln_whisper-linux-x86_64-portable"]
+
+    for name in candidates:
+        p = repo_root / name
+        if p.exists() and p.is_file():
+            return p
+    return repo_root / candidates[0]
+
+
 def main():
     repo_root = Path(__file__).resolve().parent.parent
-    default_exe = repo_root / ("gln_whisper.exe" if sys.platform == "win32" else "gln_whisper")
+    default_exe = detect_default_exe(repo_root)
 
     ap = argparse.ArgumentParser(description="Local Web UI for GLN Whisper-tiny pure-C engine.")
     ap.add_argument("--models-dir", type=Path, default=repo_root / "models", help="Directory containing .glnc model files")
@@ -237,6 +276,8 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--threads", type=int, default=min(16, os.cpu_count() or 4))
     args = ap.parse_args()
+
+    print(f"Using engine binary: {args.exe}", flush=True)
 
     models_meta = discover_models(args.models_dir, repo_root)
     workers = {

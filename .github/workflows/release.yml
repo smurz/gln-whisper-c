@@ -1,0 +1,165 @@
+name: Release Multi-Architecture Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach binaries to (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross-compilers & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
+      - name: Build Linux binaries
+        run: |
+          mkdir -p dist
+          gcc -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-linux-x86_64-avx2
+          gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-linux-x86_64-portable
+          aarch64-linux-gnu-gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-linux-arm64
+          riscv64-linux-gnu-gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-linux-riscv64
+          strip dist/gln_whisper-linux-x86_64-avx2 dist/gln_whisper-linux-x86_64-portable
+          aarch64-linux-gnu-strip dist/gln_whisper-linux-arm64
+          riscv64-linux-gnu-strip dist/gln_whisper-linux-riscv64
+          ./dist/gln_whisper-linux-x86_64-avx2 --version
+          ./dist/gln_whisper-linux-x86_64-portable --version
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./dist/gln_whisper-linux-arm64 --version
+          qemu-riscv64 -L /usr/riscv64-linux-gnu ./dist/gln_whisper-linux-riscv64 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-linux
+          path: dist/*
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS binaries
+        run: |
+          mkdir -p dist
+          clang -arch arm64 -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-macos-arm64
+          clang -arch x86_64 -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-macos-x86_64-avx2
+          clang -arch x86_64 -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o dist/gln_whisper-macos-x86_64-portable
+          strip dist/gln_whisper-macos-arm64 dist/gln_whisper-macos-x86_64-avx2 dist/gln_whisper-macos-x86_64-portable
+          lipo -create dist/gln_whisper-macos-arm64 dist/gln_whisper-macos-x86_64-portable -output dist/gln_whisper-macos-universal
+          rm -f dist/gln_whisper-macos-x86_64-portable
+          lipo -info dist/gln_whisper-macos-universal
+          ./dist/gln_whisper-macos-arm64 --version
+          ./dist/gln_whisper-macos-universal --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-macos
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build Windows x64 binaries
+        shell: cmd
+        run: |
+          mkdir dist
+          cl /nologo /O2 /arch:AVX2 /fp:fast /W3 /WX gln_whisper.c /Fe:dist\gln_whisper-windows-x86_64-avx2.exe
+          cl /nologo /O2 /fp:fast /W3 /WX gln_whisper.c /Fe:dist\gln_whisper-windows-x86_64-portable.exe
+          dist\gln_whisper-windows-x86_64-avx2.exe --version
+          dist\gln_whisper-windows-x86_64-portable.exe --version
+      - name: Setup MSVC ARM64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+      - name: Build Windows ARM64 binary
+        shell: cmd
+        run: |
+          cl /nologo /O2 /fp:fast /W3 /WX gln_whisper.c /Fe:dist\gln_whisper-windows-arm64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-windows
+          path: dist/*.exe
+
+  publish-release:
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+      - name: Fetch .glnc models from v0.1.0 and generate SHA256SUMS.txt
+        run: |
+          cd all-dist
+          chmod +x gln_whisper-linux-* gln_whisper-macos-*
+          for m in GLN_Universal_HQ.glnc Calib_GLN_13MB.glnc Calib_GLN_11MB.glnc; do
+            curl -fL "https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/${m}" -o "${m}"
+          done
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cat > release_notes.md <<'EOF'
+          ## Cross-Platform Multi-Architecture Release
+
+          Runs on **any CPU architecture** — zero external dependencies, built with native SIMD backends (`AVX2+FMA+F16C`, `ARM64-NEON`, and `Portable C99 Scalar`), universal WAV auto-resampling (mono/stereo, PCM16/24/32/Float, any sample rate -> 16 kHz), and 13 language codes.
+
+          ### Prebuilt Binaries
+
+          | Platform / Hardware | Binary | SIMD Backend |
+          | --- | --- | --- |
+          | **Windows x64** (modern PC, 2013+) | `gln_whisper-windows-x86_64-avx2.exe` | `x86_64-AVX2+FMA+F16C` |
+          | **Windows x64** (older CPU / universal) | `gln_whisper-windows-x86_64-portable.exe` | `x86_64-Portable` |
+          | **Windows ARM64** (Snapdragon X / Surface) | `gln_whisper-windows-arm64.exe` | `ARM64-NEON` |
+          | **macOS Universal** (Apple Silicon M1-M4 + Intel) | `gln_whisper-macos-universal` | `ARM64-NEON` + `x86_64-Portable` |
+          | **macOS Apple Silicon** (M1-M4 standalone) | `gln_whisper-macos-arm64` | `ARM64-NEON` |
+          | **macOS Intel** (2013+ fast) | `gln_whisper-macos-x86_64-avx2` | `x86_64-AVX2+FMA+F16C` |
+          | **Linux x64** (modern CPU, glibc 2.35+) | `gln_whisper-linux-x86_64-avx2` | `x86_64-AVX2+FMA+F16C` |
+          | **Linux x64** (older CPU / universal) | `gln_whisper-linux-x86_64-portable` | `x86_64-Portable` |
+          | **Linux ARM64** (Raspberry Pi 4/5, Jetson, Graviton) | `gln_whisper-linux-arm64` | `ARM64-NEON` |
+          | **Linux RISC-V 64** | `gln_whisper-linux-riscv64` | `RISC-V-Portable` |
+
+          ### Self-Contained `.glnc` Models (Weights + Mel Filterbank + BPE Vocab)
+
+          - **`GLN_Universal_HQ.glnc`** (22.14 MB, **data-free — recommended for live mic & all languages**)
+          - **`Calib_GLN_13MB.glnc`** (15.95 MB, 4.94x vs FP16, calibrated)
+          - **`Calib_GLN_11MB.glnc`** (14.28 MB, 5.58x vs FP16, calibrated)
+
+          ### Quick Start
+
+          ```bash
+          # macOS / Linux
+          chmod +x gln_whisper-*
+          ./gln_whisper-macos-universal GLN_Universal_HQ.glnc audio.wav --lang en
+
+          # Windows
+          gln_whisper-windows-x86_64-avx2.exe GLN_Universal_HQ.glnc audio.wav --lang en
+
+          # Browser microphone UI (auto-detects any downloaded binary + .glnc in ./ or ./models/)
+          python web/web_app.py
+          ```
+
+          Verify checksums against `SHA256SUMS.txt`.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TAG} — Multi-Architecture GLN Whisper-tiny (Windows / macOS / Linux / ARM64 / RISC-V)" --notes-file release_notes.md
+            gh release upload "${TAG}" all-dist/* --clobber
+          else
+            gh release create "${TAG}" all-dist/* --title "${TAG} — Multi-Architecture GLN Whisper-tiny (Windows / macOS / Linux / ARM64 / RISC-V)" --notes-file release_notes.md
+          fi

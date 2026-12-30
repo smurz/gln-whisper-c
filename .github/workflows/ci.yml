@@ -1,0 +1,93 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross-compilers & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
+      - name: Build Linux x86_64 (AVX2 + Portable), ARM64 (NEON), RISC-V 64
+        run: |
+          gcc -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-linux-x86_64-avx2
+          gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-linux-x86_64-portable
+          aarch64-linux-gnu-gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-linux-arm64
+          riscv64-linux-gnu-gcc -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-linux-riscv64
+      - name: Verify binaries & backend detection
+        run: |
+          ./gln_whisper-linux-x86_64-avx2 --version
+          ./gln_whisper-linux-x86_64-portable --version
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./gln_whisper-linux-arm64 --version
+          qemu-riscv64 -L /usr/riscv64-linux-gnu ./gln_whisper-linux-riscv64 --version
+      - name: End-to-end model smoke test (AVX2 vs Portable vs ARM64 NEON)
+        run: |
+          curl -fL https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/GLN_Universal_HQ.glnc -o test.glnc
+          python3 - <<'PY'
+          import math, struct, wave
+          with wave.open("tone_44k_stereo.wav", "wb") as w:
+              w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100)
+              frames = bytearray()
+              for i in range(44100):
+                  v = int(2000 * math.sin(2 * math.pi * 440.0 * i / 44100.0))
+                  frames.extend(struct.pack("<hh", v, v))
+              w.writeframes(frames)
+          PY
+          ./gln_whisper-linux-x86_64-avx2 test.glnc tone_44k_stereo.wav --lang en --max-tokens 8 --warmup 0 --repeat 1
+          ./gln_whisper-linux-x86_64-portable test.glnc tone_44k_stereo.wav --lang en --max-tokens 8 --warmup 0 --repeat 1
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./gln_whisper-linux-arm64 test.glnc tone_44k_stereo.wav --lang en --max-tokens 8 --threads 4 --warmup 0 --repeat 1
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS ARM64 (Apple Silicon NEON), x86_64 (AVX2 + Portable), Universal
+        run: |
+          clang -arch arm64 -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-macos-arm64
+          clang -arch x86_64 -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-macos-x86_64-avx2
+          clang -arch x86_64 -O3 -Wall -Wextra -Werror gln_whisper.c -lm -lpthread -o gln_whisper-macos-x86_64-portable
+          lipo -create gln_whisper-macos-arm64 gln_whisper-macos-x86_64-portable -output gln_whisper-macos-universal
+          lipo -info gln_whisper-macos-universal
+      - name: Verify native Apple Silicon execution
+        run: |
+          ./gln_whisper-macos-arm64 --version
+          ./gln_whisper-macos-universal --version
+          curl -fL https://github.com/smurz/gln-whisper-c/releases/download/v0.1.0/GLN_Universal_HQ.glnc -o test.glnc
+          python3 - <<'PY'
+          import wave
+          with wave.open("silence.wav", "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+              w.writeframes(b"\x00\x00" * 16000)
+          PY
+          ./gln_whisper-macos-universal test.glnc silence.wav --lang en --max-tokens 8 --warmup 0 --repeat 1
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows x86_64 (AVX2 + Portable)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile Windows x64 binaries
+        shell: cmd
+        run: |
+          cl /nologo /O2 /arch:AVX2 /fp:fast /W3 /WX gln_whisper.c /Fe:gln_whisper-windows-x86_64-avx2.exe
+          cl /nologo /O2 /fp:fast /W3 /WX gln_whisper.c /Fe:gln_whisper-windows-x86_64-portable.exe
+          gln_whisper-windows-x86_64-avx2.exe --version
+          gln_whisper-windows-x86_64-portable.exe --version
+      - name: Build Windows ARM64 (NEON cross-compile)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+      - name: Compile Windows ARM64 binary
+        shell: cmd
+        run: |
+          cl /nologo /O2 /fp:fast /W3 /WX gln_whisper.c /Fe:gln_whisper-windows-arm64.exe
+          dir gln_whisper-windows-arm64.exe

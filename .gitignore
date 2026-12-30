@@ -4,6 +4,10 @@
 *.o
 *.pdb
 gln_whisper
+gln_whisper-*
+!gln_whisper.c
+build/
+dist/
 
 # Model weights & compressed archives (distributed via GitHub Releases or built locally)
 *.pt

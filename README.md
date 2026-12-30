@@ -1,8 +1,8 @@
 # gln-whisper-c
 
-**Harder-Narasimhan steep-head + packed bubble-64 lattice compression for OpenAI Whisper-tiny, paired with a standalone zero-dependency pure-C AVX2/FMA/F16C runtime.**
+**Harder-Narasimhan steep-head + packed bubble-64 lattice compression for OpenAI Whisper-tiny, paired with a standalone zero-dependency cross-architecture pure-C runtime (AVX2, ARM64 NEON, and Portable C99 Scalar).**
 
-Compress OpenAI Whisper-tiny (37.76M parameters, 75.52 MB FP16 / 151 MB FP32) into self-contained `.glnc` binaries (**22.14 MB completely data-free**, or **14.28–15.95 MB calibrated**) and run full 30-second-window transcription on CPU in **~230–340 ms** from a **~257 KB** standalone C executable — no PyTorch, no ONNX, no external DLLs.
+Compress OpenAI Whisper-tiny (37.76M parameters, 75.52 MB FP16 / 151 MB FP32) into self-contained `.glnc` binaries (**22.14 MB completely data-free**, or **14.28–15.95 MB calibrated**) and run full 30-second-window transcription on **any CPU** (Windows, macOS Apple Silicon & Intel, Linux x64, Raspberry Pi / ARM64, RISC-V 64) from a **~250 KB** standalone executable — no PyTorch, no ONNX, no external DLLs.
 
 ---
 
@@ -10,34 +10,53 @@ Compress OpenAI Whisper-tiny (37.76M parameters, 75.52 MB FP16 / 151 MB FP32) in
 
 - **Data-free `GLN_Universal_HQ` (22.14 MB `.glnc`, 21.53 MB resident RAM — 3.51× vs FP16, 7.01× vs FP32):** built with **zero calibration data** (preserves all Whisper languages and live microphone acoustics). On an 87-clip strict holdout benchmark, it reaches **84.0% Top-1 token agreement** with FP16 (`0.9745` encoder cosine, `0.159` KL, `100%` clean `<EOT>`) — compared to **57.1% Top-1 / 70.4% CER** for a matched-size uncalibrated 4-bit baseline (20.73 MB), cutting CER by **3.5× overall** and **8.0× on unseen voices** (`6.3%` vs `50.2%`).
 - **Calibrated `Calib_GLN_13MB` (15.95 MB, 4.94× vs FP16) & `Calib_GLN_11MB` (14.28 MB, 5.58× vs FP16):** activation-weighted Harder-Narasimhan steep heads + upper-triangular Cholesky GPTQ + closed-form sequential ridge drift compensation (zero backpropagation).
-- **Zero-decompression pure-C AVX2 runtime ([gln_whisper.c](gln_whisper.c)):** unpacks `TRIT5` (1.625 bpp), `QUINT3` (2.75 bpp), `BIT3` (3 bpp), `BIT4` (4 bpp), and `BIT5` (5 bpp) 64-element bubbles directly inside AVX2/FMA GEMM kernels without ever expanding compressed weights to FP32. Includes built-in 16 kHz WAV loading, STFT log-mel spectrogram, BPE decoder, persistent `--serve` IPC mode, and a local browser microphone UI.
+- **Zero-decompression cross-architecture pure-C runtime ([gln_whisper.c](gln_whisper.c)):** unpacks `TRIT5` (1.625 bpp), `QUINT3` (2.75 bpp), `BIT3` (3 bpp), `BIT4` (4 bpp), and `BIT5` (5 bpp) 64-element bubbles directly inside **AVX2+FMA+F16C**, **ARM64 NEON**, or **Portable C99 Scalar** kernels without ever expanding compressed weights to FP32. Includes a universal WAV loader (auto-downmix & resample from any sample rate / mono or stereo / PCM16/24/32/Float), STFT log-mel spectrogram, BPE decoder, persistent `--serve` IPC mode, and a local browser microphone UI.
 - **Pure-NumPy compressor ([scripts/compress_gln.py](scripts/compress_gln.py)):** reads OpenAI `tiny.pt` directly with standard Python + NumPy (no PyTorch installation needed).
 
 ---
 
-## Quick Start (Prebuilt Windows Binary & Models)
+## Quick Start (Prebuilt Binaries for Every Platform)
 
-Download `gln_whisper.exe` and `GLN_Universal_HQ.glnc` (recommended for live microphone and multilingual speech) from [**GitHub Releases (`v0.1.0`)**](https://github.com/smurz/gln-whisper-c/releases/tag/v0.1.0).
+Download the binary for your hardware plus `GLN_Universal_HQ.glnc` (recommended for live microphone and multilingual speech) from [**GitHub Releases (latest)**](https://github.com/smurz/gln-whisper-c/releases/latest):
+
+| Platform / Hardware | Binary | SIMD Backend |
+| --- | --- | --- |
+| **Windows x64** (modern CPU, 2013+) | `gln_whisper-windows-x86_64-avx2.exe` | `x86_64-AVX2+FMA+F16C` |
+| **Windows x64** (older CPU / universal) | `gln_whisper-windows-x86_64-portable.exe` | `x86_64-Portable` |
+| **Windows ARM64** (Snapdragon X / Surface) | `gln_whisper-windows-arm64.exe` | `ARM64-NEON` |
+| **macOS Universal** (Apple Silicon M1–M4 + Intel) | `gln_whisper-macos-universal` | `ARM64-NEON` + `x86_64-Portable` |
+| **macOS Apple Silicon** (M1–M4) | `gln_whisper-macos-arm64` | `ARM64-NEON` |
+| **macOS Intel** (2013+ fast) | `gln_whisper-macos-x86_64-avx2` | `x86_64-AVX2+FMA+F16C` |
+| **Linux x64** (modern CPU, glibc 2.35+) | `gln_whisper-linux-x86_64-avx2` | `x86_64-AVX2+FMA+F16C` |
+| **Linux x64** (older CPU / universal) | `gln_whisper-linux-x86_64-portable` | `x86_64-Portable` |
+| **Linux ARM64** (Raspberry Pi 4/5, Jetson, Graviton) | `gln_whisper-linux-arm64` | `ARM64-NEON` |
+| **Linux RISC-V 64** | `gln_whisper-linux-riscv64` | `RISC-V-Portable` |
 
 ### 1. Command-line transcription
 
+Accepts any standard WAV file (mono or stereo, PCM16/24/32/Float, any sample rate — automatically downmixed and resampled to 16 kHz):
+
 ```bash
-# Input must be a 16 kHz, 16-bit PCM mono WAV file
-gln_whisper.exe GLN_Universal_HQ.glnc sample.wav --lang en
-gln_whisper.exe GLN_Universal_HQ.glnc sample_ru.wav --lang ru --threads 16
+# macOS / Linux
+chmod +x gln_whisper-*
+./gln_whisper-macos-universal GLN_Universal_HQ.glnc sample.wav --lang en
+./gln_whisper-linux-x86_64-avx2 GLN_Universal_HQ.glnc sample_ru.wav --lang ru
+
+# Windows
+gln_whisper-windows-x86_64-avx2.exe GLN_Universal_HQ.glnc sample.wav --lang en
 ```
 
 Supported `--lang` codes: `en`, `ru`, `de`, `es`, `fr`, `it`, `pt`, `pl`, `tr`, `uk`, `zh`, `ja`, `ko` (or any numeric Whisper language token ID `50259..50357`).
 
-### 2. Local Browser UI (Microphone + Drag-and-Drop WAV/MP3/OGG)
+### 2. Local Browser UI (Microphone + Drag-and-Drop WAV/MP3/OGG/M4A)
 
-Place your downloaded `.glnc` file(s) inside `./models/` (or alongside `gln_whisper.exe`), then run:
+Drop your downloaded binary and `.glnc` file(s) into the repo folder (or `./models/`), then run:
 
 ```bash
 python web/web_app.py
 ```
 
-Open `http://127.0.0.1:8765` in your browser. Audio from your microphone or dropped MP3/OGG/M4A/WAV files is resampled to 16 kHz mono WAV in the browser and sent to persistent warm `gln_whisper --serve` worker processes.
+`web_app.py` automatically detects the matching `gln_whisper*` binary for your OS/CPU and all `.glnc` files. Open `http://127.0.0.1:8765` to record from your microphone or drop any audio file.
 
 ---
 
@@ -106,16 +125,27 @@ Each `.glnc` file is a single 64-byte-aligned binary containing:
 
 ## Build from Source & Reproduce Compression
 
-### Compile the Pure-C AVX2 Runtime
+### Compile the Pure-C Runtime on Any Hardware
+
+**Linux / macOS / BSD / Termux (`Makefile` auto-detects x86-64, ARM64 NEON, RISC-V, etc.):**
+```bash
+make              # Optimal build for your local CPU (AVX2 on modern x64, NEON on ARM64, portable otherwise)
+make portable     # Generic build without -march=native / AVX2 (safe to copy to older machines)
+make avx2         # Explicit x86-64 AVX2 + FMA + F16C
+```
 
 **Windows (MSVC):**
 ```bat
-build.bat
+build.bat          :: Builds gln_whisper.exe (AVX2+FMA+F16C)
+build.bat portable :: Builds gln_whisper-portable.exe (universal x64, runs on any 64-bit PC)
+build.bat all      :: Builds both
 ```
 
-**Linux / macOS (x86-64 with AVX2 + FMA + F16C):**
+**CMake (cross-platform):**
 ```bash
-make
+cmake -B build && cmake --build build --config Release
+# Or portable build:
+cmake -B build -DGLN_PORTABLE=ON && cmake --build build --config Release
 ```
 
 ### Reproduce `.glnc` Models from OpenAI `tiny.pt` (Pure NumPy, No PyTorch)
@@ -143,9 +173,9 @@ python scripts/compress_gln.py --mode calibrated-11mb --calib-dir /path/to/16k_w
 ## Caveats & Limitations
 
 - **Use `GLN_Universal_HQ.glnc` for general speech:** `Calib_GLN_13MB.glnc` and `Calib_GLN_11MB.glnc` were calibrated on 16 narrow-domain TTS utterances (Russian + English). While shrinkage damping preserves multilingual reach, data-free `GLN_Universal_HQ.glnc` is significantly more robust on live microphones, background noise, and diverse accents.
-- **CPU ISA requirement:** `gln_whisper.c` currently requires an x86-64 CPU with **AVX2, FMA, and F16C** (Intel Haswell 2013+ / AMD Excavator 2015+). ARM NEON and scalar fallbacks are not yet implemented.
 - **Decoding scope:** Single 30-second Whisper window with greedy decoding (no beam search or timestamp segmentation yet; default `--max-tokens 128`, up to 216).
-- **WAV input format (CLI):** The C CLI expects 16 kHz, 16-bit PCM mono WAV files. The browser Web UI (`web/web_app.py`) handles resampling any microphone recording or audio format automatically.
+- **Audio formats:** The standalone C CLI reads WAV files natively (mono/stereo, PCM16/24/32/Float, any sample rate). For MP3/OGG/M4A/Opus or live microphone input, use the browser Web UI (`web/web_app.py`) or convert with `ffmpeg`.
+- **Portable scalar speed:** On CPUs without AVX2 or ARM64 NEON, the portable C99 fallback runs identically without crashing, at roughly 2–4× slower throughput than AVX2/NEON.
 
 ---
 

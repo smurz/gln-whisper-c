@@ -1,23 +1,68 @@
 /*
- * gln_whisper.c — Standalone Pure-C AVX2/FMA/F16C Multi-Threaded Engine for GLN-Compressed Whisper-tiny
+ * gln_whisper.c — Standalone Cross-Architecture Pure-C Engine for GLN-Compressed Whisper-tiny
  *
- * ZERO external dependencies (standard C + AVX2/FMA/F16C intrinsics + Win32 threads / POSIX pthreads).
- * Loads flat binary `.glnc` file directly into one 64-byte aligned buffer and runs full Whisper-tiny
- * inference (WAV -> STFT Log-Mel -> 4-layer Encoder -> KV-cached 4-layer Decoder -> UTF-8 text)
- * WITHOUT ever decompressing the compressed weights into full FP16/FP32 matrices in RAM.
+ * ZERO external dependencies (standard C + optional SIMD intrinsics + Win32 / POSIX pthreads).
+ * Runs on ANY hardware with compile-time SIMD backends:
+ *   - x86-64 AVX2 + FMA + F16C  (modern Intel/AMD PCs & servers)
+ *   - ARM64 NEON                (Apple Silicon M1-M4, Raspberry Pi 4/5, Linux/Windows ARM64)
+ *   - Portable C99 Scalar       (older x86-64/SSE2, x86, RISC-V, ARMv7, PowerPC, etc.)
  *
- * Build on Windows (MSVC x64):
- *   build.bat
- * Build on Linux / macOS (x86_64 with AVX2 + FMA + F16C):
- *   make   (or: gcc -O3 -march=native -mavx2 -mfma -mf16c gln_whisper.c -lm -lpthread -o gln_whisper)
+ * Loads flat binary `.glnc` file directly into a single 64-byte aligned buffer and runs full
+ * Whisper-tiny inference (WAV -> STFT Log-Mel -> 4-layer Encoder -> KV-cached 4-layer Decoder
+ * -> UTF-8 text) WITHOUT expanding compressed weights into full FP16/FP32 matrices in RAM.
  */
 #define _CRT_SECURE_NO_WARNINGS
-#include <immintrin.h>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* =========================================================================
+ * Architecture & SIMD Backend Selection
+ * ========================================================================= */
+#if !defined(GLN_FORCE_SCALAR) && defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#define GLN_SIMD_AVX2 1
+#define GLN_BACKEND_NAME "x86_64-AVX2+FMA+F16C"
+#include <immintrin.h>
+#elif !defined(GLN_FORCE_SCALAR) && (defined(__aarch64__) || defined(_M_ARM64))
+#define GLN_SIMD_NEON 1
+#define GLN_BACKEND_NAME "ARM64-NEON"
+#include <arm_neon.h>
+#else
+#define GLN_SIMD_SCALAR 1
+#if defined(__x86_64__) || defined(_M_X64)
+#define GLN_BACKEND_NAME "x86_64-Portable"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define GLN_BACKEND_NAME "ARM64-Portable"
+#elif defined(__riscv)
+#define GLN_BACKEND_NAME "RISC-V-Portable"
+#else
+#define GLN_BACKEND_NAME "Portable-Scalar"
+#endif
+#endif
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#endif
+
+static inline void cpu_pause(void) {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(_M_ARM64)
+    __yield();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    /* portable no-op */
+#endif
+}
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -29,7 +74,10 @@ static double now_ms(void) {
     QueryPerformanceCounter(&t);
     return 1000.0 * (double)t.QuadPart / (double)freq.QuadPart;
 }
-static void *aligned_alloc64(size_t sz) { return _aligned_malloc((sz + 63) & ~(size_t)63, 64); }
+static void *aligned_alloc64(size_t sz) {
+    size_t n = (sz + 63) & ~(size_t)63;
+    return _aligned_malloc(n ? n : 64, 64);
+}
 static void aligned_free64(void *p) { _aligned_free(p); }
 #else
 #include <pthread.h>
@@ -56,6 +104,7 @@ static void aligned_free64(void *p) { free(p); }
 /* =========================================================================
  * 0. Lightweight Persistent Spin-Wait Thread Pool (Win32 + POSIX pthreads)
  *    - <1 us wakeup during active inference, 0% CPU when idle (--serve mode)
+ *    - Full SEQ_CST memory barriers for weakly-ordered ARM64 CPUs
  * ========================================================================= */
 typedef void (*ParallelFn)(int tid, int start, int end, void *ctx);
 
@@ -70,12 +119,14 @@ typedef struct {
     ParallelFn fn;
     void *ctx;
     int total_items;
-    volatile LONG next_idx;
     int chunk_size;
     volatile LONG gen;
-    volatile LONG active_workers;
     volatile LONG sleeping_workers;
     volatile LONG shutdown;
+    char pad0[64];
+    volatile LONG next_idx;
+    char pad1[64];
+    volatile LONG active_workers;
 } ThreadPool;
 
 static ThreadPool g_tp;
@@ -102,7 +153,7 @@ static DWORD WINAPI tp_worker_proc(LPVOID arg) {
         while (g_tp.gen == my_gen && !g_tp.shutdown) {
             if (spins < 100000) {
                 ++spins;
-                _mm_pause();
+                cpu_pause();
             } else {
                 AcquireSRWLockExclusive(&g_tp.lock);
                 InterlockedIncrement(&g_tp.sleeping_workers);
@@ -148,15 +199,16 @@ static void tp_parallel_for(int n_items, int chunk, ParallelFn fn, void *ctx) {
     g_tp.chunk_size = chunk > 0 ? chunk : 1;
     g_tp.next_idx = 0;
     g_tp.active_workers = g_tp.n_threads - 1;
-    _ReadWriteBarrier();
+    MemoryBarrier();
     InterlockedIncrement(&g_tp.gen);
+    MemoryBarrier();
     if (g_tp.sleeping_workers > 0) {
         AcquireSRWLockExclusive(&g_tp.lock);
         WakeAllConditionVariable(&g_tp.cv_start);
         ReleaseSRWLockExclusive(&g_tp.lock);
     }
     tp_run_worker_body(0);
-    while (g_tp.active_workers > 0) _mm_pause();
+    while (g_tp.active_workers > 0) cpu_pause();
 }
 
 static void tp_destroy(void) {
@@ -181,12 +233,14 @@ typedef struct {
     ParallelFn fn;
     void *ctx;
     int total_items;
-    volatile int next_idx;
     int chunk_size;
     volatile int gen;
-    volatile int active_workers;
     volatile int sleeping_workers;
     volatile int shutdown;
+    char pad0[64];
+    volatile int next_idx;
+    char pad1[64];
+    volatile int active_workers;
 } ThreadPool;
 
 static ThreadPool g_tp;
@@ -197,7 +251,7 @@ static void tp_run_worker_body(int tid) {
     int total = g_tp.total_items;
     int chunk = g_tp.chunk_size;
     for (;;) {
-        int start = __sync_fetch_and_add(&g_tp.next_idx, chunk);
+        int start = __atomic_fetch_add(&g_tp.next_idx, chunk, __ATOMIC_RELAXED);
         if (start >= total) break;
         int end = start + chunk;
         if (end > total) end = total;
@@ -210,24 +264,26 @@ static void *tp_worker_proc(void *arg) {
     int my_gen = 0;
     for (;;) {
         int spins = 0;
-        while (__atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE) == my_gen && !g_tp.shutdown) {
+        while (__atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE) == my_gen &&
+               !__atomic_load_n(&g_tp.shutdown, __ATOMIC_ACQUIRE)) {
             if (spins < 100000) {
                 ++spins;
-                _mm_pause();
+                cpu_pause();
             } else {
                 pthread_mutex_lock(&g_tp.lock);
-                __sync_fetch_and_add(&g_tp.sleeping_workers, 1);
-                if (__atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE) == my_gen && !g_tp.shutdown) {
+                __atomic_add_fetch(&g_tp.sleeping_workers, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_tp.gen, __ATOMIC_SEQ_CST) == my_gen &&
+                    !__atomic_load_n(&g_tp.shutdown, __ATOMIC_ACQUIRE)) {
                     pthread_cond_wait(&g_tp.cv_start, &g_tp.lock);
                 }
-                __sync_fetch_and_sub(&g_tp.sleeping_workers, 1);
+                __atomic_sub_fetch(&g_tp.sleeping_workers, 1, __ATOMIC_SEQ_CST);
                 pthread_mutex_unlock(&g_tp.lock);
             }
         }
-        if (g_tp.shutdown) return NULL;
+        if (__atomic_load_n(&g_tp.shutdown, __ATOMIC_ACQUIRE)) return NULL;
         my_gen = __atomic_load_n(&g_tp.gen, __ATOMIC_ACQUIRE);
         tp_run_worker_body(tid);
-        __sync_fetch_and_sub(&g_tp.active_workers, 1);
+        __atomic_sub_fetch(&g_tp.active_workers, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -255,22 +311,22 @@ static void tp_parallel_for(int n_items, int chunk, ParallelFn fn, void *ctx) {
     g_tp.ctx = ctx;
     g_tp.total_items = n_items;
     g_tp.chunk_size = chunk > 0 ? chunk : 1;
-    g_tp.next_idx = 0;
-    g_tp.active_workers = g_tp.n_threads - 1;
-    __atomic_add_fetch(&g_tp.gen, 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&g_tp.sleeping_workers, __ATOMIC_ACQUIRE) > 0) {
+    __atomic_store_n(&g_tp.next_idx, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tp.active_workers, g_tp.n_threads - 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_tp.gen, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_tp.sleeping_workers, __ATOMIC_SEQ_CST) > 0) {
         pthread_mutex_lock(&g_tp.lock);
         pthread_cond_broadcast(&g_tp.cv_start);
         pthread_mutex_unlock(&g_tp.lock);
     }
     tp_run_worker_body(0);
-    while (__atomic_load_n(&g_tp.active_workers, __ATOMIC_ACQUIRE) > 0) _mm_pause();
+    while (__atomic_load_n(&g_tp.active_workers, __ATOMIC_ACQUIRE) > 0) cpu_pause();
 }
 
 static void tp_destroy(void) {
     if (g_tp.n_threads <= 1) return;
     pthread_mutex_lock(&g_tp.lock);
-    g_tp.shutdown = 1;
+    __atomic_store_n(&g_tp.shutdown, 1, __ATOMIC_SEQ_CST);
     pthread_cond_broadcast(&g_tp.cv_start);
     pthread_mutex_unlock(&g_tp.lock);
     for (int i = 1; i < g_tp.n_threads; ++i) pthread_join(g_tp.handles[i], NULL);
@@ -280,7 +336,7 @@ static void tp_destroy(void) {
 #endif
 
 /* =========================================================================
- * 1. Binary Format (.glnc) & Lookup Tables
+ * 1. Binary Format (.glnc), Exact IEEE-754 FP16 Table & Lookup Tables
  * ========================================================================= */
 enum {
     KIND_FP16_RAW = 0,
@@ -331,6 +387,45 @@ static uint64_t LUT_TRIT5_U64[256];
 static int8_t LUT_QUINT3[256][3];
 static uint32_t LUT_QUINT3_U32[256];
 
+#ifndef GLN_SIMD_AVX2
+static float FP16_LUT[65536];
+
+static float fp16_bits_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (uint32_t)(h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+#endif
+
+static inline float fp16_to_f32(uint16_t h) {
+#ifdef GLN_SIMD_AVX2
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#else
+    return FP16_LUT[h];
+#endif
+}
+
 static void init_luts(void) {
     memset(LUT_TRIT5, 0, sizeof(LUT_TRIT5));
     memset(LUT_TRIT5_U64, 0, sizeof(LUT_TRIT5_U64));
@@ -358,6 +453,26 @@ static void init_luts(void) {
         }
         memcpy(&LUT_QUINT3_U32[i], tmp, 4);
     }
+#ifndef GLN_SIMD_AVX2
+    for (int h = 0; h < 65536; ++h) FP16_LUT[h] = fp16_bits_to_f32((uint16_t)h);
+#endif
+}
+
+/* =========================================================================
+ * Vector Math Helpers (AVX2 / NEON / Scalar)
+ * ========================================================================= */
+static inline float gelu_scalar(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+}
+
+#ifdef GLN_SIMD_AVX2
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
 }
 
 static inline __m256 exp256_ps(__m256 x) {
@@ -402,10 +517,41 @@ static inline __m256 gelu256_ps(__m256 x) {
     __m256 erf_z = _mm256_or_ps(erf_az, sign);
     return _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf_z)));
 }
-
-static inline float fp16_to_f32(uint16_t h) {
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#elif defined(GLN_SIMD_NEON)
+static inline float32x4_t exp_f32x4(float32x4_t x) {
+    x = vmaxq_f32(vdupq_n_f32(-87.33654475f), vminq_f32(vdupq_n_f32(88.3762626647949f), x));
+    float32x4_t fx = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+    float32x4_t r = vfmsq_f32(x, fx, vdupq_n_f32(0.693359375f));
+    r = vfmsq_f32(r, fx, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), p, vmulq_f32(r, r));
+    int32x4_t emm0 = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(0x7f));
+    float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(emm0, 23));
+    return vmulq_f32(p, pow2n);
 }
+
+static inline float32x4_t gelu_f32x4(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t z = vmulq_f32(x, vdupq_n_f32(0.7071067811865475244f));
+    uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(z), vdupq_n_u32(0x80000000u));
+    float32x4_t az = vabsq_f32(z);
+    float32x4_t t = vdivq_f32(one, vfmaq_f32(one, vdupq_n_f32(0.3275911f), az));
+    float32x4_t poly = vdupq_n_f32(1.061405429f);
+    poly = vfmaq_f32(vdupq_n_f32(-1.453152027f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32(1.421413741f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32(-0.284496736f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32(0.254829592f), poly, t);
+    poly = vmulq_f32(poly, t);
+    float32x4_t erf_az = vfmsq_f32(one, poly, exp_f32x4(vnegq_f32(vmulq_f32(az, az))));
+    float32x4_t erf_z = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(erf_az), sign));
+    return vmulq_f32(vdupq_n_f32(0.5f), vmulq_f32(x, vaddq_f32(one, erf_z)));
+}
+#endif
 
 typedef struct {
     uint32_t kind, d0, d1, d2, r, bs, scheme, pad;
@@ -600,7 +746,7 @@ static int load_model(WhisperModel *m, const char *path) {
 }
 
 /* =========================================================================
- * 3. AVX2 Bubble-64 Unpacking & Fused Dot-Product / GEMM Kernels
+ * 3. Bubble-64 Unpacking & Fused Dot-Product / GEMM Kernels
  * ========================================================================= */
 static inline void unpack_bubble64_i8(uint32_t scheme, const uint8_t *src, int8_t *dst) {
     if (scheme == SCH_TRIT5) {
@@ -620,6 +766,7 @@ static inline void unpack_bubble64_i8(uint32_t scheme, const uint8_t *src, int8_
             dst[g * 8 + 7] = (int8_t)(((b >> 21) & 7u) - 3);
         }
     } else if (scheme == SCH_BIT4) {
+#ifdef GLN_SIMD_AVX2
         const __m256i mask = _mm256_set1_epi8(0x0F);
         const __m256i seven = _mm256_set1_epi8(7);
         __m256i p = _mm256_loadu_si256((const __m256i *)src);
@@ -631,6 +778,23 @@ static inline void unpack_bubble64_i8(uint32_t scheme, const uint8_t *src, int8_
         __m256i r1 = _mm256_permute2x128_si256(a0, a1, 0x31);
         _mm256_storeu_si256((__m256i *)dst, r0);
         _mm256_storeu_si256((__m256i *)(dst + 32), r1);
+#elif defined(GLN_SIMD_NEON)
+        const uint8x16_t mask = vdupq_n_u8(0x0F);
+        const int8x16_t seven = vdupq_n_s8(7);
+        for (int blk = 0; blk < 2; ++blk) {
+            uint8x16_t p = vld1q_u8(src + blk * 16);
+            int8x16x2_t pair;
+            pair.val[0] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask)), seven);
+            pair.val[1] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), seven);
+            vst2q_s8(dst + blk * 32, pair);
+        }
+#else
+        for (int j = 0; j < 32; ++j) {
+            uint8_t b = src[j];
+            dst[2 * j + 0] = (int8_t)((b & 0x0Fu) - 7);
+            dst[2 * j + 1] = (int8_t)((b >> 4) - 7);
+        }
+#endif
     } else {
         for (int g = 0; g < 8; ++g) {
             const uint8_t *p = src + g * 5;
@@ -641,16 +805,8 @@ static inline void unpack_bubble64_i8(uint32_t scheme, const uint8_t *src, int8_
     }
 }
 
-static inline float hsum256_ps(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
-}
-
 static inline float dot64_i8_f32(const int8_t *w64, const float *x64) {
+#ifdef GLN_SIMD_AVX2
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     for (int k = 0; k < 64; k += 16) {
@@ -662,15 +818,40 @@ static inline float dot64_i8_f32(const int8_t *w64, const float *x64) {
         acc1 = _mm256_fmadd_ps(wf1, _mm256_loadu_ps(x64 + k + 8), acc1);
     }
     return hsum256_ps(_mm256_add_ps(acc0, acc1));
+#elif defined(GLN_SIMD_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int k = 0; k < 64; k += 8) {
+        int16x8_t w16 = vmovl_s8(vld1_s8(w64 + k));
+        float32x4_t wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16)));
+        float32x4_t wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16)));
+        acc0 = vfmaq_f32(acc0, wf0, vld1q_f32(x64 + k));
+        acc1 = vfmaq_f32(acc1, wf1, vld1q_f32(x64 + k + 4));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int k = 0; k < 64; k += 4) {
+        s0 += (float)w64[k + 0] * x64[k + 0];
+        s1 += (float)w64[k + 1] * x64[k + 1];
+        s2 += (float)w64[k + 2] * x64[k + 2];
+        s3 += (float)w64[k + 3] * x64[k + 3];
+    }
+    return (s0 + s1) + (s2 + s3);
+#endif
 }
 
 static inline void unpack_row_f32(const TensorView *tv, int row, float *dst, int N) {
     if (tv->kind == KIND_FP16_RAW) {
         const uint16_t *src = ((const uint16_t *)tv->raw) + (size_t)row * N;
+#ifdef GLN_SIMD_AVX2
         for (int j = 0; j < N; j += 8) {
             __m128i h = _mm_loadu_si128((const __m128i *)(src + j));
             _mm256_storeu_ps(dst + j, _mm256_cvtph_ps(h));
         }
+#else
+        for (int j = 0; j < N; ++j) dst[j] = fp16_to_f32(src[j]);
+#endif
         return;
     }
     int nb_row = N / 64;
@@ -680,13 +861,25 @@ static inline void unpack_row_f32(const TensorView *tv, int row, float *dst, int
     int8_t w64[72];
     for (int b = 0; b < nb_row; ++b) {
         unpack_bubble64_i8(tv->scheme, pk_row + b * bpb, w64);
-        __m256 sc = _mm256_set1_ps(fp16_to_f32(st_row[b]));
+        float sc_f = fp16_to_f32(st_row[b]);
         float *out = dst + b * 64;
+#ifdef GLN_SIMD_AVX2
+        __m256 sc = _mm256_set1_ps(sc_f);
         for (int k = 0; k < 64; k += 8) {
             __m128i wi = _mm_loadl_epi64((const __m128i *)(w64 + k));
             __m256 wf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wi)), sc);
             _mm256_storeu_ps(out + k, wf);
         }
+#elif defined(GLN_SIMD_NEON)
+        float32x4_t sc = vdupq_n_f32(sc_f);
+        for (int k = 0; k < 64; k += 8) {
+            int16x8_t w16 = vmovl_s8(vld1_s8(w64 + k));
+            vst1q_f32(out + k + 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16))), sc));
+            vst1q_f32(out + k + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16))), sc));
+        }
+#else
+        for (int k = 0; k < 64; ++k) out[k] = (float)w64[k] * sc_f;
+#endif
     }
 }
 
@@ -706,6 +899,7 @@ static void gemv_fp16_worker(int tid, int m0, int m1, void *arg) {
     int N = c->N;
     for (int m = m0; m < m1; ++m) {
         const uint16_t *wr = wraw + (size_t)m * N;
+#ifdef GLN_SIMD_AVX2
         __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
         for (int j = 0; j < N; j += 16) {
             __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j)));
@@ -714,6 +908,18 @@ static void gemv_fp16_worker(int tid, int m0, int m1, void *arg) {
             acc1 = _mm256_fmadd_ps(wf1, _mm256_loadu_ps(c->X + j + 8), acc1);
         }
         float s = hsum256_ps(_mm256_add_ps(acc0, acc1));
+#else
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = 0;
+        for (; j + 3 < N; j += 4) {
+            s0 += fp16_to_f32(wr[j + 0]) * c->X[j + 0];
+            s1 += fp16_to_f32(wr[j + 1]) * c->X[j + 1];
+            s2 += fp16_to_f32(wr[j + 2]) * c->X[j + 2];
+            s3 += fp16_to_f32(wr[j + 3]) * c->X[j + 3];
+        }
+        float s = (s0 + s1) + (s2 + s3);
+        for (; j < N; ++j) s += fp16_to_f32(wr[j]) * c->X[j];
+#endif
         c->Y[m] = c->bias ? (s + c->bias[m]) : s;
     }
 }
@@ -739,15 +945,26 @@ static void gemv_packed_worker(int tid, int m0, int m1, void *arg) {
     if (r > 0) {
         for (int k = 0; k < r; ++k) {
             float tk = c->steep_tmp[k];
-            __m256 vtk = _mm256_set1_ps(tk);
             const int8_t *ak = W->A_Q + (size_t)k * M;
             int m = m0;
+#ifdef GLN_SIMD_AVX2
+            __m256 vtk = _mm256_set1_ps(tk);
             for (; m + 7 < m1; m += 8) {
                 __m128i aq = _mm_loadl_epi64((const __m128i *)(ak + m));
                 __m256 af = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aq));
                 __m256 yv = _mm256_loadu_ps(c->Y + m);
                 _mm256_storeu_ps(c->Y + m, _mm256_fmadd_ps(vtk, af, yv));
             }
+#elif defined(GLN_SIMD_NEON)
+            float32x4_t vtk = vdupq_n_f32(tk);
+            for (; m + 7 < m1; m += 8) {
+                int16x8_t a16 = vmovl_s8(vld1_s8(ak + m));
+                float32x4_t af0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(a16)));
+                float32x4_t af1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(a16)));
+                vst1q_f32(c->Y + m + 0, vfmaq_f32(vld1q_f32(c->Y + m + 0), vtk, af0));
+                vst1q_f32(c->Y + m + 4, vfmaq_f32(vld1q_f32(c->Y + m + 4), vtk, af1));
+            }
+#endif
             for (; m < m1; ++m) c->Y[m] += tk * (float)ak[m];
         }
     }
@@ -778,12 +995,21 @@ static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
             if (r > 0) {
                 for (int k = 0; k < r; ++k) {
                     float aik = (float)W->A_Q[(size_t)k * M + (m0 + i)];
-                    __m256 va = _mm256_set1_ps(aik);
                     const float *bk = c->B_f32 + (size_t)k * N;
+#ifdef GLN_SIMD_AVX2
+                    __m256 va = _mm256_set1_ps(aik);
                     for (int j = 0; j < N; j += 8) {
                         __m256 wv = _mm256_loadu_ps(wi + j);
                         _mm256_storeu_ps(wi + j, _mm256_fmadd_ps(va, _mm256_loadu_ps(bk + j), wv));
                     }
+#elif defined(GLN_SIMD_NEON)
+                    float32x4_t va = vdupq_n_f32(aik);
+                    for (int j = 0; j < N; j += 4) {
+                        vst1q_f32(wi + j, vfmaq_f32(vld1q_f32(wi + j), va, vld1q_f32(bk + j)));
+                    }
+#else
+                    for (int j = 0; j < N; ++j) wi[j] += aik * bk[j];
+#endif
                 }
             }
         }
@@ -802,6 +1028,11 @@ static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
                 const float *w1 = W_tile + (size_t)(i + 1) * N;
                 const float *w2 = W_tile + (size_t)(i + 2) * N;
                 const float *w3 = W_tile + (size_t)(i + 3) * N;
+                float b0 = c->bias ? c->bias[m0 + i + 0] : 0.0f;
+                float b1 = c->bias ? c->bias[m0 + i + 1] : 0.0f;
+                float b2 = c->bias ? c->bias[m0 + i + 2] : 0.0f;
+                float b3 = c->bias ? c->bias[m0 + i + 3] : 0.0f;
+#ifdef GLN_SIMD_AVX2
                 __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
                 __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
                 __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps(), a23 = _mm256_setzero_ps();
@@ -818,16 +1049,50 @@ static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
                     __m256 wv3 = _mm256_loadu_ps(w3 + j);
                     a03 = _mm256_fmadd_ps(xv0, wv3, a03); a13 = _mm256_fmadd_ps(xv1, wv3, a13); a23 = _mm256_fmadd_ps(xv2, wv3, a23);
                 }
-                float b0 = c->bias ? c->bias[m0 + i + 0] : 0.0f;
-                float b1 = c->bias ? c->bias[m0 + i + 1] : 0.0f;
-                float b2 = c->bias ? c->bias[m0 + i + 2] : 0.0f;
-                float b3 = c->bias ? c->bias[m0 + i + 3] : 0.0f;
                 y0[i + 0] = hsum256_ps(a00) + b0; y0[i + 1] = hsum256_ps(a01) + b1; y0[i + 2] = hsum256_ps(a02) + b2; y0[i + 3] = hsum256_ps(a03) + b3;
                 y1[i + 0] = hsum256_ps(a10) + b0; y1[i + 1] = hsum256_ps(a11) + b1; y1[i + 2] = hsum256_ps(a12) + b2; y1[i + 3] = hsum256_ps(a13) + b3;
                 y2[i + 0] = hsum256_ps(a20) + b0; y2[i + 1] = hsum256_ps(a21) + b1; y2[i + 2] = hsum256_ps(a22) + b2; y2[i + 3] = hsum256_ps(a23) + b3;
+#elif defined(GLN_SIMD_NEON)
+                float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f), a02 = vdupq_n_f32(0.0f), a03 = vdupq_n_f32(0.0f);
+                float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f), a12 = vdupq_n_f32(0.0f), a13 = vdupq_n_f32(0.0f);
+                float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f), a22 = vdupq_n_f32(0.0f), a23 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < N; j += 4) {
+                    float32x4_t xv0 = vld1q_f32(x0 + j);
+                    float32x4_t xv1 = vld1q_f32(x1 + j);
+                    float32x4_t xv2 = vld1q_f32(x2 + j);
+                    float32x4_t wv0 = vld1q_f32(w0 + j);
+                    a00 = vfmaq_f32(a00, xv0, wv0); a10 = vfmaq_f32(a10, xv1, wv0); a20 = vfmaq_f32(a20, xv2, wv0);
+                    float32x4_t wv1 = vld1q_f32(w1 + j);
+                    a01 = vfmaq_f32(a01, xv0, wv1); a11 = vfmaq_f32(a11, xv1, wv1); a21 = vfmaq_f32(a21, xv2, wv1);
+                    float32x4_t wv2 = vld1q_f32(w2 + j);
+                    a02 = vfmaq_f32(a02, xv0, wv2); a12 = vfmaq_f32(a12, xv1, wv2); a22 = vfmaq_f32(a22, xv2, wv2);
+                    float32x4_t wv3 = vld1q_f32(w3 + j);
+                    a03 = vfmaq_f32(a03, xv0, wv3); a13 = vfmaq_f32(a13, xv1, wv3); a23 = vfmaq_f32(a23, xv2, wv3);
+                }
+                y0[i + 0] = vaddvq_f32(a00) + b0; y0[i + 1] = vaddvq_f32(a01) + b1; y0[i + 2] = vaddvq_f32(a02) + b2; y0[i + 3] = vaddvq_f32(a03) + b3;
+                y1[i + 0] = vaddvq_f32(a10) + b0; y1[i + 1] = vaddvq_f32(a11) + b1; y1[i + 2] = vaddvq_f32(a12) + b2; y1[i + 3] = vaddvq_f32(a13) + b3;
+                y2[i + 0] = vaddvq_f32(a20) + b0; y2[i + 1] = vaddvq_f32(a21) + b1; y2[i + 2] = vaddvq_f32(a22) + b2; y2[i + 3] = vaddvq_f32(a23) + b3;
+#else
+                float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+                float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+                float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+                for (int j = 0; j < N; ++j) {
+                    float xv0 = x0[j], xv1 = x1[j], xv2 = x2[j];
+                    float wv0 = w0[j], wv1 = w1[j], wv2 = w2[j], wv3 = w3[j];
+                    a00 += xv0 * wv0; a10 += xv1 * wv0; a20 += xv2 * wv0;
+                    a01 += xv0 * wv1; a11 += xv1 * wv1; a21 += xv2 * wv1;
+                    a02 += xv0 * wv2; a12 += xv1 * wv2; a22 += xv2 * wv2;
+                    a03 += xv0 * wv3; a13 += xv1 * wv3; a23 += xv2 * wv3;
+                }
+                y0[i + 0] = a00 + b0; y0[i + 1] = a01 + b1; y0[i + 2] = a02 + b2; y0[i + 3] = a03 + b3;
+                y1[i + 0] = a10 + b0; y1[i + 1] = a11 + b1; y1[i + 2] = a12 + b2; y1[i + 3] = a13 + b3;
+                y2[i + 0] = a20 + b0; y2[i + 1] = a21 + b1; y2[i + 2] = a22 + b2; y2[i + 3] = a23 + b3;
+#endif
             }
             for (; i < bm; ++i) {
                 const float *wi = W_tile + (size_t)i * N;
+                float bi = c->bias ? c->bias[m0 + i] : 0.0f;
+#ifdef GLN_SIMD_AVX2
                 __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps();
                 for (int j = 0; j < N; j += 8) {
                     __m256 wv = _mm256_loadu_ps(wi + j);
@@ -835,8 +1100,21 @@ static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
                     c1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + j), wv, c1);
                     c2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + j), wv, c2);
                 }
-                float bi = c->bias ? c->bias[m0 + i] : 0.0f;
                 y0[i] = hsum256_ps(c0) + bi; y1[i] = hsum256_ps(c1) + bi; y2[i] = hsum256_ps(c2) + bi;
+#elif defined(GLN_SIMD_NEON)
+                float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < N; j += 4) {
+                    float32x4_t wv = vld1q_f32(wi + j);
+                    c0 = vfmaq_f32(c0, vld1q_f32(x0 + j), wv);
+                    c1 = vfmaq_f32(c1, vld1q_f32(x1 + j), wv);
+                    c2 = vfmaq_f32(c2, vld1q_f32(x2 + j), wv);
+                }
+                y0[i] = vaddvq_f32(c0) + bi; y1[i] = vaddvq_f32(c1) + bi; y2[i] = vaddvq_f32(c2) + bi;
+#else
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+                for (int j = 0; j < N; ++j) { float wv = wi[j]; c0 += x0[j] * wv; c1 += x1[j] * wv; c2 += x2[j] * wv; }
+                y0[i] = c0 + bi; y1[i] = c1 + bi; y2[i] = c2 + bi;
+#endif
             }
         }
         for (; t < T; ++t) {
@@ -844,9 +1122,20 @@ static void gemm_tile_worker(int tid, int tile0, int tile1, void *arg) {
             float *yt = c->Y + (size_t)t * M + m0;
             for (int i = 0; i < bm; ++i) {
                 const float *wi = W_tile + (size_t)i * N;
+                float bi = c->bias ? c->bias[m0 + i] : 0.0f;
+#ifdef GLN_SIMD_AVX2
                 __m256 c0 = _mm256_setzero_ps();
                 for (int j = 0; j < N; j += 8) c0 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + j), _mm256_loadu_ps(wi + j), c0);
-                yt[i] = c->bias ? (hsum256_ps(c0) + c->bias[m0 + i]) : hsum256_ps(c0);
+                yt[i] = hsum256_ps(c0) + bi;
+#elif defined(GLN_SIMD_NEON)
+                float32x4_t c0 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < N; j += 4) c0 = vfmaq_f32(c0, vld1q_f32(xt + j), vld1q_f32(wi + j));
+                yt[i] = vaddvq_f32(c0) + bi;
+#else
+                float c0 = 0.0f;
+                for (int j = 0; j < N; ++j) c0 += xt[j] * wi[j];
+                yt[i] = c0 + bi;
+#endif
             }
         }
     }
@@ -862,17 +1151,31 @@ static void linear_forward(const float *X, int T, const TensorView *W, const flo
         if (r > 0) {
             for (int k = 0; k < r; ++k) {
                 const int8_t *bq = W->B_Q + (size_t)k * N;
+#ifdef GLN_SIMD_AVX2
                 __m256 acc = _mm256_setzero_ps();
                 for (int j = 0; j < N; j += 8) {
                     __m128i wi = _mm_loadl_epi64((const __m128i *)(bq + j));
                     acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wi)), _mm256_loadu_ps(X + j), acc);
                 }
-                steep_tmp[k] = hsum256_ps(acc) * fp16_to_f32(W->B_scale_fp16[k]) * fp16_to_f32(W->A_scale_fp16[k]);
+                float dot = hsum256_ps(acc);
+#elif defined(GLN_SIMD_NEON)
+                float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < N; j += 8) {
+                    int16x8_t w16 = vmovl_s8(vld1_s8(bq + j));
+                    acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16))), vld1q_f32(X + j));
+                    acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16))), vld1q_f32(X + j + 4));
+                }
+                float dot = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+                float dot = 0.0f;
+                for (int j = 0; j < N; ++j) dot += (float)bq[j] * X[j];
+#endif
+                steep_tmp[k] = dot * fp16_to_f32(W->B_scale_fp16[k]) * fp16_to_f32(W->A_scale_fp16[k]);
             }
         }
         GemvCtx ctx = {X, W, bias, Y, steep_tmp, M, N, r};
         ParallelFn fn = (W->kind == KIND_FP16_RAW) ? gemv_fp16_worker : gemv_packed_worker;
-        if ((size_t)M * N < 80000) {
+        if ((size_t)M * (size_t)N < 80000) {
             fn(0, 0, M, &ctx);
         } else {
             int chunk = (M > 4096) ? 1024 : 48;
@@ -924,14 +1227,15 @@ static void layernorm_forward(const float *X, int T, int D, const float *w, cons
     else ln_worker(0, 0, T, &ctx);
 }
 
-static inline float gelu_scalar(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
-}
 static void gelu_worker(int tid, int i0, int i1, void *arg) {
     (void)tid;
     float *X = (float *)arg;
     int i = i0;
+#ifdef GLN_SIMD_AVX2
     for (; i + 7 < i1; i += 8) _mm256_storeu_ps(X + i, gelu256_ps(_mm256_loadu_ps(X + i)));
+#elif defined(GLN_SIMD_NEON)
+    for (; i + 3 < i1; i += 4) vst1q_f32(X + i, gelu_f32x4(vld1q_f32(X + i)));
+#endif
     for (; i < i1; ++i) X[i] = gelu_scalar(X[i]);
 }
 static void gelu_inplace(float *X, int n) {
@@ -953,7 +1257,7 @@ static void unpack_conv_weight(const TensorView *W, float *dst) {
         unpack_bubble64_i8(W->scheme, W->packed + b * bpb, w64);
         float sc = fp16_to_f32(W->step_fp16[b]);
         for (int k = 0; k < 64; ++k) {
-            size_t idx = b * 64 + k;
+            size_t idx = b * 64 + (size_t)k;
             if (idx < total) dst[idx] = (float)w64[k] * sc;
         }
     }
@@ -974,7 +1278,7 @@ static void conv_im2col_worker(int tid, int t0, int t1, void *arg) {
         for (int kk = 0; kk < 3; ++kk) {
             int pos = p0 + kk;
             float *dst = ct + kk * c->c_in;
-            if (pos < 0 || pos >= c->L) memset(dst, 0, c->c_in * sizeof(float));
+            if (pos < 0 || pos >= c->L) memset(dst, 0, (size_t)c->c_in * sizeof(float));
             else for (int ic = 0; ic < c->c_in; ++ic) dst[ic] = c->X[(size_t)ic * c->L + pos];
         }
     }
@@ -990,15 +1294,30 @@ static void conv_gemm_worker(int tid, int oc0, int oc1, void *arg) {
         float *yo = c->Y + (size_t)oc * L_out;
         for (int t = 0; t < L_out; ++t) {
             const float *ct = c->cols + (size_t)t * K;
-            __m256 acc = _mm256_setzero_ps();
             int j = 0;
+#ifdef GLN_SIMD_AVX2
+            __m256 acc = _mm256_setzero_ps();
             for (; j + 7 < K; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo + j), _mm256_loadu_ps(ct + j), acc);
             float s = hsum256_ps(acc) + bo;
+#elif defined(GLN_SIMD_NEON)
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            for (; j + 7 < K; j += 8) {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(wo + j), vld1q_f32(ct + j));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(wo + j + 4), vld1q_f32(ct + j + 4));
+            }
+            float s = vaddvq_f32(vaddq_f32(acc0, acc1)) + bo;
+#else
+            float s = bo;
+#endif
             for (; j < K; ++j) s += wo[j] * ct[j];
             yo[t] = s;
         }
         int t = 0;
+#ifdef GLN_SIMD_AVX2
         for (; t + 7 < L_out; t += 8) _mm256_storeu_ps(yo + t, gelu256_ps(_mm256_loadu_ps(yo + t)));
+#elif defined(GLN_SIMD_NEON)
+        for (; t + 3 < L_out; t += 4) vst1q_f32(yo + t, gelu_f32x4(vld1q_f32(yo + t)));
+#endif
         for (; t < L_out; ++t) yo[t] = gelu_scalar(yo[t]);
     }
 }
@@ -1075,7 +1394,7 @@ static void token_embed_lookup(int tid, const TensorView *emb, float *dst) {
 }
 
 /* =========================================================================
- * 5. Multi-Head Attention (AVX2 Unrolled dh=64 + AVX2 Softmax)
+ * 5. Multi-Head Attention (Unrolled dh=64 for AVX2 / NEON / Scalar)
  * ========================================================================= */
 typedef struct {
     const float *Q, *K, *V;
@@ -1096,7 +1415,9 @@ static void mha_worker(int tid, int idx0, int idx1, void *arg) {
         const float *vh = c->V + (size_t)h * c->Tk * 64;
         int limit = (c->causal_offset >= 0) ? (c->causal_offset + t + 1) : c->Tk;
         if (limit > c->Tk) limit = c->Tk;
+        float *dst = c->Out + (size_t)t * (c->H * 64) + h * 64;
 
+#ifdef GLN_SIMD_AVX2
         __m256 vs = _mm256_set1_ps(inv_sqrt_d);
         __m256 q0 = _mm256_mul_ps(_mm256_loadu_ps(qh +  0), vs);
         __m256 q1 = _mm256_mul_ps(_mm256_loadu_ps(qh +  8), vs);
@@ -1153,11 +1474,79 @@ static void mha_worker(int tid, int idx0, int idx1, void *arg) {
             o6 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 48), o6);
             o7 = _mm256_fmadd_ps(w, _mm256_loadu_ps(vs_row + 56), o7);
         }
-        float *dst = c->Out + (size_t)t * (c->H * 64) + h * 64;
         _mm256_storeu_ps(dst +  0, o0); _mm256_storeu_ps(dst +  8, o1);
         _mm256_storeu_ps(dst + 16, o2); _mm256_storeu_ps(dst + 24, o3);
         _mm256_storeu_ps(dst + 32, o4); _mm256_storeu_ps(dst + 40, o5);
         _mm256_storeu_ps(dst + 48, o6); _mm256_storeu_ps(dst + 56, o7);
+#elif defined(GLN_SIMD_NEON)
+        float32x4_t vs = vdupq_n_f32(inv_sqrt_d);
+        float32x4_t qv[16];
+        for (int k = 0; k < 16; ++k) qv[k] = vmulq_f32(vld1q_f32(qh + k * 4), vs);
+        float mx = -1e30f;
+        for (int s = 0; s < limit; ++s) {
+            const float *ks = kh + (size_t)s * 64;
+            float32x4_t d0 = vmulq_f32(qv[0], vld1q_f32(ks +  0));
+            float32x4_t d1 = vmulq_f32(qv[1], vld1q_f32(ks +  4));
+            float32x4_t d2 = vmulq_f32(qv[2], vld1q_f32(ks +  8));
+            float32x4_t d3 = vmulq_f32(qv[3], vld1q_f32(ks + 12));
+            for (int k = 4; k < 16; k += 4) {
+                d0 = vfmaq_f32(d0, qv[k + 0], vld1q_f32(ks + (k + 0) * 4));
+                d1 = vfmaq_f32(d1, qv[k + 1], vld1q_f32(ks + (k + 1) * 4));
+                d2 = vfmaq_f32(d2, qv[k + 2], vld1q_f32(ks + (k + 2) * 4));
+                d3 = vfmaq_f32(d3, qv[k + 3], vld1q_f32(ks + (k + 3) * 4));
+            }
+            float v = vaddvq_f32(vaddq_f32(vaddq_f32(d0, d1), vaddq_f32(d2, d3)));
+            scores[s] = v;
+            if (v > mx) mx = v;
+        }
+        float32x4_t vmx = vdupq_n_f32(mx);
+        float32x4_t vsum = vdupq_n_f32(0.0f);
+        int s = 0;
+        for (; s + 3 < limit; s += 4) {
+            float32x4_t ev = exp_f32x4(vsubq_f32(vld1q_f32(scores + s), vmx));
+            vst1q_f32(scores + s, ev);
+            vsum = vaddq_f32(vsum, ev);
+        }
+        float sum = vaddvq_f32(vsum);
+        for (; s < limit; ++s) {
+            float e = expf(scores[s] - mx);
+            scores[s] = e;
+            sum += e;
+        }
+        float inv_s = 1.0f / sum;
+        float32x4_t ov[16];
+        for (int k = 0; k < 16; ++k) ov[k] = vdupq_n_f32(0.0f);
+        for (int s2 = 0; s2 < limit; ++s2) {
+            float32x4_t w = vdupq_n_f32(scores[s2] * inv_s);
+            const float *vs_row = vh + (size_t)s2 * 64;
+            for (int k = 0; k < 16; ++k) ov[k] = vfmaq_f32(ov[k], w, vld1q_f32(vs_row + k * 4));
+        }
+        for (int k = 0; k < 16; ++k) vst1q_f32(dst + k * 4, ov[k]);
+#else
+        float q_sc[64];
+        for (int k = 0; k < 64; ++k) q_sc[k] = qh[k] * inv_sqrt_d;
+        float mx = -1e30f;
+        for (int s = 0; s < limit; ++s) {
+            const float *ks = kh + (size_t)s * 64;
+            float v = 0.0f;
+            for (int k = 0; k < 64; ++k) v += q_sc[k] * ks[k];
+            scores[s] = v;
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0f;
+        for (int s = 0; s < limit; ++s) {
+            float e = expf(scores[s] - mx);
+            scores[s] = e;
+            sum += e;
+        }
+        float inv_s = 1.0f / sum;
+        memset(dst, 0, 64 * sizeof(float));
+        for (int s2 = 0; s2 < limit; ++s2) {
+            float w = scores[s2] * inv_s;
+            const float *vs_row = vh + (size_t)s2 * 64;
+            for (int k = 0; k < 64; ++k) dst[k] += w * vs_row[k];
+        }
+#endif
     }
     aligned_free64(scores);
 }
@@ -1325,7 +1714,8 @@ static void whisper_decode_step(const WhisperModel *m, DecoderCache *c, const in
 }
 
 /* =========================================================================
- * 7. Exact WAV Loader + STFT Log-Mel Spectrogram
+ * 7. Universal WAV Loader (PCM16/24/32/Float, Mono/Stereo, Auto-Resample)
+ *    + Exact Whisper STFT Log-Mel Spectrogram
  * ========================================================================= */
 static float DFT_COS[201][400];
 static float DFT_SIN[201][400];
@@ -1344,27 +1734,108 @@ static void init_dft_tables(void) {
     g_dft_ready = 1;
 }
 
+static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static int load_wav_16k(const char *path, float *out480k) {
     memset(out480k, 0, 480000 * sizeof(float));
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "Cannot open WAV %s\n", path); return -1; }
     uint8_t hdr[12];
-    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) != 0) { fclose(f); return -1; }
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    uint16_t audio_fmt = 1, channels = 1, bits = 16;
+    uint32_t sample_rate = 16000;
     while (1) {
         uint8_t ch[8];
         if (fread(ch, 1, 8, f) != 8) { fclose(f); return -1; }
-        uint32_t csz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) | ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+        uint32_t csz = rd_u32_le(ch + 4);
+        if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16) {
+            uint8_t fmt[40];
+            uint32_t to_read = csz < sizeof(fmt) ? csz : (uint32_t)sizeof(fmt);
+            if (fread(fmt, 1, to_read, f) != to_read) { fclose(f); return -1; }
+            audio_fmt = rd_u16_le(fmt + 0);
+            channels = rd_u16_le(fmt + 2);
+            sample_rate = rd_u32_le(fmt + 4);
+            bits = rd_u16_le(fmt + 14);
+            if (audio_fmt == 0xFFFE && to_read >= 26) audio_fmt = rd_u16_le(fmt + 24);
+            if (csz > to_read) fseek(f, (long)(csz - to_read), SEEK_CUR);
+            if (csz & 1u) fseek(f, 1, SEEK_CUR);
+            continue;
+        }
         if (memcmp(ch, "data", 4) == 0) {
-            size_t n_samp = csz / 2;
-            if (n_samp > 480000) n_samp = 480000;
-            int16_t *pcm = (int16_t *)malloc(n_samp * sizeof(int16_t));
-            size_t rd = fread(pcm, 2, n_samp, f);
-            for (size_t i = 0; i < rd; ++i) out480k[i] = (float)pcm[i] / 32768.0f;
-            free(pcm);
+            if (channels == 0 || sample_rate == 0 || (bits != 16 && bits != 24 && bits != 32)) {
+                fprintf(stderr, "Unsupported WAV format (fmt=%u ch=%u sr=%u bits=%u)\n",
+                        audio_fmt, channels, sample_rate, bits);
+                fclose(f);
+                return -1;
+            }
+            size_t bytes_per_samp = bits / 8;
+            size_t frame_bytes = bytes_per_samp * channels;
+            size_t total_frames = csz / frame_bytes;
+            /* Fast exact path: 16 kHz mono PCM16 */
+            if (audio_fmt == 1 && channels == 1 && sample_rate == 16000 && bits == 16) {
+                size_t n_samp = total_frames > 480000 ? 480000 : total_frames;
+                int16_t *pcm = (int16_t *)malloc(n_samp * sizeof(int16_t));
+                size_t rd = fread(pcm, 2, n_samp, f);
+                for (size_t i = 0; i < rd; ++i) out480k[i] = (float)pcm[i] / 32768.0f;
+                free(pcm);
+                fclose(f);
+                return 0;
+            }
+            /* General WAV path: decode up to 30 s, downmix to mono, linear-resample to 16 kHz */
+            size_t max_in_frames = (size_t)sample_rate * 30;
+            if (total_frames > max_in_frames) total_frames = max_in_frames;
+            uint8_t *raw = (uint8_t *)malloc(total_frames * frame_bytes);
+            size_t rd_frames = raw ? fread(raw, frame_bytes, total_frames, f) : 0;
             fclose(f);
+            if (!raw || rd_frames == 0) { free(raw); return -1; }
+            float *mono = (float *)malloc(rd_frames * sizeof(float));
+            float inv_ch = 1.0f / (float)channels;
+            for (size_t i = 0; i < rd_frames; ++i) {
+                float acc = 0.0f;
+                const uint8_t *fp = raw + i * frame_bytes;
+                for (uint16_t c = 0; c < channels; ++c) {
+                    const uint8_t *sp = fp + (size_t)c * bytes_per_samp;
+                    if (audio_fmt == 3 && bits == 32) {
+                        float v; memcpy(&v, sp, 4); acc += v;
+                    } else if (bits == 16) {
+                        int16_t v = (int16_t)rd_u16_le(sp); acc += (float)v / 32768.0f;
+                    } else if (bits == 24) {
+                        int32_t v = (int32_t)((uint32_t)sp[0] | ((uint32_t)sp[1] << 8) | ((uint32_t)sp[2] << 16));
+                        if (v & 0x800000) v |= ~0xFFFFFF;
+                        acc += (float)v / 8388608.0f;
+                    } else {
+                        int32_t v = (int32_t)rd_u32_le(sp); acc += (float)((double)v / 2147483648.0);
+                    }
+                }
+                mono[i] = acc * inv_ch;
+            }
+            free(raw);
+            if (sample_rate == 16000) {
+                size_t n = rd_frames > 480000 ? 480000 : rd_frames;
+                memcpy(out480k, mono, n * sizeof(float));
+            } else {
+                double ratio = (double)sample_rate / 16000.0;
+                size_t out_n = (size_t)((double)rd_frames / ratio);
+                if (out_n > 480000) out_n = 480000;
+                for (size_t i = 0; i < out_n; ++i) {
+                    double pos = (double)i * ratio;
+                    size_t i0 = (size_t)pos;
+                    size_t i1 = (i0 + 1 < rd_frames) ? (i0 + 1) : (rd_frames - 1);
+                    float frac = (float)(pos - (double)i0);
+                    out480k[i] = mono[i0] * (1.0f - frac) + mono[i1] * frac;
+                }
+            }
+            free(mono);
             return 0;
         }
-        fseek(f, (long)((csz + 1) & ~1u), SEEK_CUR);
+        fseek(f, (long)((csz + 1u) & ~1u), SEEK_CUR);
     }
 }
 
@@ -1377,13 +1848,27 @@ static void stft_worker(int tid, int f0, int f1, void *arg) {
         const float *fr = c->pad + f * 160;
         float *mf = c->mag + (size_t)f * 201;
         float e = 0.0f;
+#ifdef GLN_SIMD_AVX2
+        __m256 ev = _mm256_setzero_ps();
         for (int n = 0; n < 400; n += 8) {
             __m256 v = _mm256_loadu_ps(fr + n);
-            e += hsum256_ps(_mm256_mul_ps(v, v));
+            ev = _mm256_fmadd_ps(v, v, ev);
         }
+        e = hsum256_ps(ev);
+#elif defined(GLN_SIMD_NEON)
+        float32x4_t ev = vdupq_n_f32(0.0f);
+        for (int n = 0; n < 400; n += 4) {
+            float32x4_t v = vld1q_f32(fr + n);
+            ev = vfmaq_f32(ev, v, v);
+        }
+        e = vaddvq_f32(ev);
+#else
+        for (int n = 0; n < 400; ++n) e += fr[n] * fr[n];
+#endif
         if (e == 0.0f) { memset(mf, 0, 201 * sizeof(float)); continue; }
         for (int k = 0; k <= 200; ++k) {
             const float *cc = DFT_COS[k], *ss = DFT_SIN[k];
+#ifdef GLN_SIMD_AVX2
             __m256 re = _mm256_setzero_ps(), im = _mm256_setzero_ps();
             for (int n = 0; n < 400; n += 8) {
                 __m256 xv = _mm256_loadu_ps(fr + n);
@@ -1391,6 +1876,18 @@ static void stft_worker(int tid, int f0, int f1, void *arg) {
                 im = _mm256_fmadd_ps(xv, _mm256_loadu_ps(ss + n), im);
             }
             float r = hsum256_ps(re), imv = hsum256_ps(im);
+#elif defined(GLN_SIMD_NEON)
+            float32x4_t re = vdupq_n_f32(0.0f), im = vdupq_n_f32(0.0f);
+            for (int n = 0; n < 400; n += 4) {
+                float32x4_t xv = vld1q_f32(fr + n);
+                re = vfmaq_f32(re, xv, vld1q_f32(cc + n));
+                im = vfmaq_f32(im, xv, vld1q_f32(ss + n));
+            }
+            float r = vaddvq_f32(re), imv = vaddvq_f32(im);
+#else
+            float r = 0.0f, imv = 0.0f;
+            for (int n = 0; n < 400; ++n) { r += fr[n] * cc[n]; imv += fr[n] * ss[n]; }
+#endif
             mf[k] = r * r + imv * imv;
         }
     }
@@ -1404,10 +1901,18 @@ static void mel_proj_worker(int tid, int m0, int m1, void *arg) {
         float *out = c->mel + mb * 3000;
         for (int f = 0; f < 3000; ++f) {
             const float *mf = c->mag + (size_t)f * 201;
-            __m256 acc = _mm256_setzero_ps();
             int k = 0;
+#ifdef GLN_SIMD_AVX2
+            __m256 acc = _mm256_setzero_ps();
             for (; k + 7 < 201; k += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(flt + k), _mm256_loadu_ps(mf + k), acc);
             float s = hsum256_ps(acc);
+#elif defined(GLN_SIMD_NEON)
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (; k + 3 < 201; k += 4) acc = vfmaq_f32(acc, vld1q_f32(flt + k), vld1q_f32(mf + k));
+            float s = vaddvq_f32(acc);
+#else
+            float s = 0.0f;
+#endif
             for (; k < 201; ++k) s += flt[k] * mf[k];
             if (s < 1e-10f) s = 1e-10f;
             out[f] = log10f(s);
@@ -1539,11 +2044,18 @@ int main(int argc, char **argv) {
     init_luts();
     init_dft_tables();
 
+    if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("gln_whisper v0.2.0 (%s)\n", GLN_BACKEND_NAME);
+        return 0;
+    }
+
     if (argc < 3) {
+        printf("gln_whisper v0.2.0 (%s)\n", GLN_BACKEND_NAME);
         printf("Usage:\n");
         printf("  gln_whisper <model.glnc> <audio.wav> [--lang en|ru|de|es|fr|...] [--max-tokens N] [--threads N] [--warmup N] [--repeat N]\n");
         printf("  gln_whisper <model.glnc> --batch-test <speech_dir> [--threads N]\n");
         printf("  gln_whisper <model.glnc> --serve [--max-tokens N] [--threads N]\n");
+        printf("  gln_whisper --version\n");
         return 1;
     }
 
@@ -1569,7 +2081,7 @@ int main(int argc, char **argv) {
     double ms_load = now_ms() - t_load0;
 
     if (serve_mode) {
-        printf("READY %.2f %.1f %d\n", (double)m.file_bytes / 1e6, ms_load, g_tp.n_threads);
+        printf("READY %.2f %.1f %d %s\n", (double)m.file_bytes / 1e6, ms_load, g_tp.n_threads, GLN_BACKEND_NAME);
         fflush(stdout);
         char line[1024];
         while (fgets(line, sizeof(line), stdin)) {
@@ -1596,8 +2108,8 @@ int main(int argc, char **argv) {
                 else if (ch == '\t') printf("\\t");
                 else if (ch >= 0x20) putchar(ch);
             }
-            printf("\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"size_mb\":%.2f,\"load_ms\":%.1f}\n",
-                   nt, mm, me, md, mm + me + md, (double)m.file_bytes / 1e6, ms_load);
+            printf("\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}\n",
+                   nt, mm, me, md, mm + me + md, (double)m.file_bytes / 1e6, ms_load, GLN_BACKEND_NAME);
             fflush(stdout);
         }
         aligned_free64(m.file_buf);
@@ -1605,10 +2117,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("[gln_whisper C] Model=%s | Size=%.2f MB | Threads=%d | Load=%.1f ms\n",
-           model_path, (double)m.file_bytes / 1e6, g_tp.n_threads, ms_load);
+    printf("[gln_whisper C | %s] Model=%s | Size=%.2f MB | Threads=%d | Load=%.1f ms\n",
+           GLN_BACKEND_NAME, model_path, (double)m.file_bytes / 1e6, g_tp.n_threads, ms_load);
 
     if (!batch_mode) {
+        if (!wav_path) { fprintf(stderr, "Missing WAV path.\n"); aligned_free64(m.file_buf); tp_destroy(); return 1; }
         char text[2048];
         double mm = 0, me = 0, md = 0;
         int nt = 0;
@@ -1630,7 +2143,7 @@ int main(int argc, char **argv) {
         char mpath[512];
         snprintf(mpath, sizeof(mpath), "%s/manifest.jsonl", speech_dir);
         FILE *f = fopen(mpath, "rb");
-        if (!f) { fprintf(stderr, "Cannot open %s\n", mpath); tp_destroy(); return 1; }
+        if (!f) { fprintf(stderr, "Cannot open %s\n", mpath); aligned_free64(m.file_buf); tp_destroy(); return 1; }
         char line[2048];
         double times[256], sum_m = 0, sum_e = 0, sum_d = 0;
         int n = 0;

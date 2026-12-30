@@ -251,7 +251,6 @@ static void tp_parallel_for(int n_items, int chunk, ParallelFn fn, void *ctx) {
     (void)chunk;
     if (n_items > 0) fn(0, 0, n_items, ctx);
 }
-static inline void tp_destroy(void) {}
 #else
 typedef struct {
     int n_threads;
@@ -2382,8 +2381,12 @@ const char *gln_wasm_transcribe_pcm(const float *pcm_16k, int n_samples, const c
         else if (ch >= 0x20) { g_wasm_json[pos++] = (char)ch; }
     }
     snprintf(g_wasm_json + pos, sizeof(g_wasm_json) - pos,
-             "\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}",
-             nt, mm, me, md, mm + me + md, (double)g_wasm_model.file_bytes / 1e6, g_wasm_load_ms, GLN_BACKEND_NAME);
+             "\",\"tokens\":%d,\"mel_ms\":%.1f,\"enc_ms\":%.1f,\"dec_ms\":%.1f,\"total_ms\":%.1f,"
+             "\"conv_ms\":%.1f,\"gemm_ms\":%.1f,\"mha_ms\":%.1f,\"kv_ms\":%.1f,\"blk_ms\":%.1f,\"emb_ms\":%.1f,"
+             "\"size_mb\":%.2f,\"load_ms\":%.1f,\"backend\":\"%s\"}",
+             nt, mm, me, md, mm + me + md,
+             g_ms_conv, g_ms_enc_gemm, g_ms_enc_mha, g_ms_dec_kv, g_ms_dec_blk, g_ms_dec_emb,
+             (double)g_wasm_model.file_bytes / 1e6, g_wasm_load_ms, GLN_BACKEND_NAME);
     return g_wasm_json;
 }
 #else

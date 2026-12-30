@@ -44,7 +44,7 @@ jobs:
           qemu-aarch64 -L /usr/aarch64-linux-gnu ./gln_whisper-linux-arm64 test.glnc tone_44k_stereo.wav --lang en --max-tokens 8 --threads 4 --warmup 0 --repeat 1
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build macOS ARM64 (Apple Silicon NEON), x86_64 (AVX2 + Portable), Universal
